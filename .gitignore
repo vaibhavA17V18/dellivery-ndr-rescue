@@ -1,0 +1,52 @@
+# Restricted competition datasets
+/data/
+/analytics/reports/private/
+
+# Secrets and environment variables
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.jks
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+.ruff_cache/
+.mypy_cache/
+
+# Java and Maven
+target/
+*.class
+
+# Node.js and React
+node_modules/
+dist/
+coverage/
+
+# Local databases and vector storage
+*.sqlite
+*.sqlite3
+*.db
+chroma_data/
+postgres_data/
+redis_data/
+
+# Logs
+*.log
+logs/
+
+# IDE and operating system
+.idea/
+.vscode/
+.DS_Store
+
+# Local infrastructure secrets
+kubeconfig
+secrets/

@@ -1,0 +1,45 @@
+# AI Usage Log
+
+## Purpose
+
+This document records the use of AI-assisted tools during the development of Dellivery NDR Rescue for the AccioJob India AI Open.
+
+AI assistance is used for learning, planning, implementation guidance, debugging, documentation and engineering review. The developer remains responsible for understanding, validating and testing the resulting implementation.
+
+## Usage Records
+
+### 22 December 2026 — Project Foundation
+
+**AI tool:** ChatGPT
+
+**Assistance provided:**
+
+- Business problem and competition requirement discussions.
+- Technology stack selection and architecture trade-off analysis.
+- Development environment setup guidance.
+- Git, GitHub and SSH configuration guidance.
+- Repository organization and security recommendations.
+- Initial README and AI usage log drafting.
+- Development roadmap and EDA planning.
+
+**Developer decisions:**
+
+- Selected a Java and Python microservices architecture within a single monorepo.
+- Selected Kong as the API gateway.
+- Prioritized data exploration before finalizing detailed implementation architecture.
+- Established a dedicated GitHub repository and SSH identity.
+
+**Verification performed:**
+
+- Verified development environment tools.
+- Successfully authenticated with GitHub using SSH.
+- Verified remote repository connectivity.
+- Tested Git ignore rules for restricted datasets, environment files and private analysis outputs.
+
+## Data Privacy
+
+Restricted competition datasets, raw customer conversations, personal information and credentials must not be submitted to external AI assistance tools.
+
+## Ongoing Review
+
+This log will be updated throughout development to record significant AI assistance, implementation decisions, corrections and verification activities.
