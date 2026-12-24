@@ -1,0 +1,45 @@
+
+name: dellivery
+
+services:
+  postgres:
+    image: postgres:17
+    container_name: dellivery-postgres
+
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Password required}
+      POSTGRES_INITDB_ARGS: "--auth-local=scram-sha-256 --auth-host=scram-sha-256"
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  tms-integration:
+    build:
+      context: ./services/tms-integration
+      dockerfile: Dockerfile
+
+    container_name: dellivery-tms
+    restart: unless-stopped
+
+    environment:
+      TMS_DB_PASSWORD: ${TMS_DB_PASSWORD:?Password required}
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres_data:

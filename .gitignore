@@ -50,3 +50,5 @@ logs/
 # Local infrastructure secrets
 kubeconfig
 secrets/
+
+/storage/
