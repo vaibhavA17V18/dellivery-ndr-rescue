@@ -1,11 +1,9 @@
-
 name: dellivery
 
 services:
   postgres:
     image: postgres:17
     container_name: dellivery-postgres
-
     restart: unless-stopped
 
     environment:
@@ -30,12 +28,39 @@ services:
     build:
       context: ./services/tms-integration
       dockerfile: Dockerfile
-
     container_name: dellivery-tms
     restart: unless-stopped
 
     environment:
       TMS_DB_PASSWORD: ${TMS_DB_PASSWORD:?Password required}
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  ndr-operations:
+    build:
+      context: ./services/ndr-operations
+      dockerfile: Dockerfile
+    container_name: dellivery-ndr
+    restart: unless-stopped
+
+    environment:
+      NDR_DB_PASSWORD: ${NDR_DB_PASSWORD:?Password required}
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  ai-intelligence:
+    build:
+      context: ./services/ai-intelligence
+      dockerfile: Dockerfile
+    container_name: dellivery-ai
+    restart: unless-stopped
+
+    environment:
+      AI_DB_PASSWORD: ${AI_DB_PASSWORD:?Password required}
 
     depends_on:
       postgres:
