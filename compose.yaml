@@ -1,6 +1,7 @@
 name: dellivery
 
 services:
+
   postgres:
     image: postgres:17
     container_name: dellivery-postgres
@@ -24,29 +25,56 @@ services:
       timeout: 5s
       retries: 10
 
+  redis:
+    image: redis:7-alpine
+    container_name: dellivery-redis
+    restart: unless-stopped
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   tms-integration:
     build:
       context: ./services/tms-integration
       dockerfile: Dockerfile
+
     container_name: dellivery-tms
     restart: unless-stopped
 
     environment:
       TMS_DB_PASSWORD: ${TMS_DB_PASSWORD:?Password required}
+      TMS_API_KEY: ${TMS_API_KEY:?API key required}
+
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?Internal token required}
+
+      NDR_OPERATIONS_URL: http://ndr-operations:8080
+
+      TMS_POLLING_ENABLED: ${TMS_POLLING_ENABLED:-false}
+      TMS_OUTBOX_ENABLED: ${TMS_OUTBOX_ENABLED:-false}
 
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   ndr-operations:
     build:
       context: ./services/ndr-operations
       dockerfile: Dockerfile
+
     container_name: dellivery-ndr
     restart: unless-stopped
 
     environment:
       NDR_DB_PASSWORD: ${NDR_DB_PASSWORD:?Password required}
+
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?Internal token required}
+
+      NDR_PROCESSING_ENABLED: ${NDR_PROCESSING_ENABLED:-false}
 
     depends_on:
       postgres:
@@ -56,6 +84,7 @@ services:
     build:
       context: ./services/ai-intelligence
       dockerfile: Dockerfile
+
     container_name: dellivery-ai
     restart: unless-stopped
 
