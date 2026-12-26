@@ -30,6 +30,9 @@ services:
     container_name: dellivery-redis
     restart: unless-stopped
 
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -52,8 +55,8 @@ services:
 
       NDR_OPERATIONS_URL: http://ndr-operations:8080
 
-      TMS_POLLING_ENABLED: ${TMS_POLLING_ENABLED:-false}
-      TMS_OUTBOX_ENABLED: ${TMS_OUTBOX_ENABLED:-false}
+      TMS_POLLING_ENABLED: ${TMS_POLLING_ENABLED:-true}
+      TMS_OUTBOX_ENABLED: ${TMS_OUTBOX_ENABLED:-true}
 
     depends_on:
       postgres:
@@ -74,7 +77,25 @@ services:
 
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?Internal token required}
 
-      NDR_PROCESSING_ENABLED: ${NDR_PROCESSING_ENABLED:-false}
+      NDR_PROCESSING_ENABLED: ${NDR_PROCESSING_ENABLED:-true}
+      OPS_TOKEN: ${OPS_TOKEN:?Set OPS_TOKEN}
+      EVAL_ENABLED: ${EVAL_ENABLED:-false}
+      REMINDER_MINUTES: ${REMINDER_MINUTES:-20}
+      VOICE_MINUTES: ${VOICE_MINUTES:-30}
+      META_TOKEN: ${META_TOKEN:-}
+      META_PHONE_ID: ${META_PHONE_ID:-}
+      META_TEMPLATE_NAME: ${META_TEMPLATE_NAME:-}
+      META_TEMPLATE_LANGUAGE: ${META_TEMPLATE_LANGUAGE:-en_US}
+      META_API_VERSION: ${META_API_VERSION:-}
+      META_VERIFY_TOKEN: ${META_VERIFY_TOKEN:-}
+      META_APP_SECRET: ${META_APP_SECRET:-}
+      CHANNEL_TEST_ALLOWLIST: ${CHANNEL_TEST_ALLOWLIST:-}
+      EXOTEL_ACCOUNT: ${EXOTEL_ACCOUNT:-}
+      EXOTEL_KEY: ${EXOTEL_KEY:-}
+      EXOTEL_TOKEN: ${EXOTEL_TOKEN:-}
+      EXOTEL_HOST: ${EXOTEL_HOST:-api.exotel.com}
+      EXOTEL_CALLER: ${EXOTEL_CALLER:-}
+      EXOTEL_FLOW_URL: ${EXOTEL_FLOW_URL:-}
 
     depends_on:
       postgres:
@@ -90,10 +111,40 @@ services:
 
     environment:
       AI_DB_PASSWORD: ${AI_DB_PASSWORD:?Password required}
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?Internal token required}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      CONTEXT_LLM_ENABLED: ${CONTEXT_LLM_ENABLED:-false}
+      GEMINI_LLM_MODEL: ${GEMINI_LLM_MODEL:-gemini-2.5-flash-lite}
+      GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-001}
+      CHROMA_PATH: /chroma
+    volumes:
+      - chroma_data:/chroma
 
     depends_on:
       postgres:
         condition: service_healthy
 
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+
+  kong:
+    image: kong:3.9
+    restart: unless-stopped
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /kong/kong.yaml
+      KONG_PROXY_ACCESS_LOG: /dev/null
+      KONG_ADMIN_LISTEN: "off"
+    volumes:
+      - ./infrastructure/kong/kong.yaml:/kong/kong.yaml:ro
+    ports:
+      - "${PUBLIC_PORT:-8088}:8000"
+    depends_on:
+      - frontend
+      - ndr-operations
+
 volumes:
   postgres_data:
+  chroma_data:
+  redis_data:

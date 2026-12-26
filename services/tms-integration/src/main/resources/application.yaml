@@ -50,7 +50,7 @@ tms:
   polling:
     enabled: ${TMS_POLLING_ENABLED:false}
     initial-delay-ms: 10000
-    delay-ms: 30000
+    delay-ms: 120000
 
   outbox:
     enabled: ${TMS_OUTBOX_ENABLED:false}

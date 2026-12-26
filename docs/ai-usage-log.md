@@ -43,3 +43,11 @@ Restricted competition datasets, raw customer conversations, personal informatio
 ## Ongoing Review
 
 This log will be updated throughout development to record significant AI assistance, implementation decisions, corrections and verification activities.
+
+## Full source bundle
+AI assisted static inspection, generated remaining proposed service code, migrations, UI, and tests. Existing user-run feature 1 retained. Decisions were based on the published brief and agreed stack. New integration and provider behavior require user-side verification; no fabricated test outputs, evaluation scores or deployment claims.
+
+## Modular release
+AI assistance reorganized the integrated release into the original directory structure, extracted executable modules, added tests and a checked installer. The candidate requires full rebuild, integration testing and human review before claiming live completion.
+
+- 26 Dec: AI-assisted full-source assembly and fixes to write-back recovery timing, error diagnostics, address rejection handling and local policy fallback. User-run live address verification remains incomplete; no success fabricated.

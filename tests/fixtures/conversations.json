@@ -1,0 +1,1 @@
+[{"reason_code":"CUSTOMER_NOT_REACHABLE","language":"en","text":"Please deliver on a valid date in the morning","expected":"reattempt"},{"reason_code":"CUSTOMER_REFUSED","language":"en","text":"This is not mine","expected":"rto"},{"reason_code":"COD_NOT_READY","language":"en","text":"STOP","expected":"opt_out"}]

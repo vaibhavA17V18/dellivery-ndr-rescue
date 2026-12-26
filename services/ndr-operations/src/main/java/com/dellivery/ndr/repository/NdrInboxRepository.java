@@ -12,14 +12,9 @@ import java.util.UUID;
 @Repository
 public class NdrInboxRepository {
 
-    public static final class ConflictingEventException
-            extends RuntimeException {
-
-        public ConflictingEventException(String message) {
-            super(message);
-        }
+    public static final class ConflictingEventException extends RuntimeException {
+        public ConflictingEventException() { super("Conflicting NDR event"); }
     }
-
 
     private final JdbcTemplate jdbc;
 
@@ -82,7 +77,7 @@ public class NdrInboxRepository {
         );
 
         if (!Boolean.TRUE.equals(existing)) {
-            throw new ConflictingEventException("Conflicting NDR event");
+            throw new ConflictingEventException();
         }
 
         return false;

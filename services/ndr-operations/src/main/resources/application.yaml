@@ -2,6 +2,11 @@ server:
   port: 8080
 
 spring:
+  task:
+    scheduling:
+      pool:
+        size: 3
+
   application:
     name: ndr-operations
 
@@ -40,3 +45,10 @@ ndr:
     enabled: ${NDR_PROCESSING_ENABLED:false}
     initial-delay-ms: 5000
     delay-ms: 2000
+app:
+  ops-token: ${OPS_TOKEN}
+  eval-enabled: ${EVAL_ENABLED:false}
+  tms-url: ${TMS_INTERNAL_URL:http://tms-integration:8080}
+  ai-url: ${AI_INTERNAL_URL:http://ai-intelligence:8000}
+  reminder-minutes: ${REMINDER_MINUTES:20}
+  voice-minutes: ${VOICE_MINUTES:30}

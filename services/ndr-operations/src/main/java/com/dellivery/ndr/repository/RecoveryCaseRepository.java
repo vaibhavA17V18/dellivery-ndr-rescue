@@ -173,7 +173,7 @@ public class RecoveryCaseRepository {
             OffsetDateTime attemptedAt,
             int priorityScore
     ) {
-        return jdbc.queryForObject("""
+        UUID caseId = jdbc.queryForObject("""
             INSERT INTO ndr.cases (
                 source_event_id,
                 connection_id,
@@ -203,5 +203,11 @@ public class RecoveryCaseRepository {
                 attemptedAt,
                 priorityScore
         );
+        jdbc.update("""
+            INSERT INTO ndr.timeline(case_id,kind,detail)
+            SELECT ?, 'NDR_INGESTED', jsonb_build_object('reason',CAST(? AS TEXT),'attempt',CAST(? AS INTEGER),'attempted_at',CAST(? AS TIMESTAMPTZ))
+            WHERE NOT EXISTS(SELECT 1 FROM ndr.timeline WHERE case_id=? AND kind='NDR_INGESTED')
+            """,caseId,reasonCode,attemptNo,attemptedAt,caseId);
+        return caseId;
     }
 }

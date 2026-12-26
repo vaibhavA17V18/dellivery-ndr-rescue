@@ -52,3 +52,6 @@ kubeconfig
 secrets/
 
 /storage/
+
+/infrastructure/kubernetes/generated/
+/tests/evaluation/private/

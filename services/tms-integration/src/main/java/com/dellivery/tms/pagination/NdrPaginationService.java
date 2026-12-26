@@ -45,6 +45,7 @@ public class NdrPaginationService {
     ) {
 
         int page = 1;
+
         int totalPages = 0;
         int totalReceived = 0;
         int totalInserted = 0;
@@ -89,6 +90,7 @@ public class NdrPaginationService {
 
             if (nextPageNode.isNull()) {
                 nextPage = null;
+
             } else {
 
                 if (!nextPageNode.isIntegralNumber()

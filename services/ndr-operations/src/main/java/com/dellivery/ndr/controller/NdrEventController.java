@@ -11,9 +11,9 @@ import tools.jackson.databind.JsonNode;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Map;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
-import java.util.Map;
 import java.util.UUID;
 
 @RestController
@@ -28,10 +28,8 @@ public class NdrEventController {
             @Value("${internal.service.token}")
             String internalToken
     ) {
-
         if (internalToken == null ||
                 internalToken.isBlank()) {
-
             throw new IllegalArgumentException(
                     "Internal service token is required"
             );
@@ -49,7 +47,6 @@ public class NdrEventController {
             ) String suppliedToken,
             @RequestBody JsonNode body
     ) {
-
         if (suppliedToken == null ||
                 !MessageDigest.isEqual(
                         internalToken.getBytes(
@@ -59,25 +56,16 @@ public class NdrEventController {
                                 StandardCharsets.UTF_8
                         )
                 )) {
-
             throw new ResponseStatusException(
                     HttpStatus.UNAUTHORIZED
             );
         }
 
-        if (body == null || !body.isObject()) {
-
-            throw new ResponseStatusException(
-                    HttpStatus.BAD_REQUEST,
-                    "Invalid event body"
-            );
-        }
-
+        if (body == null || !body.isObject()) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         UUID eventId;
         UUID connectionId;
 
         try {
-
             eventId = UUID.fromString(
                     body.path("event_id").asText()
             );
@@ -85,9 +73,7 @@ public class NdrEventController {
             connectionId = UUID.fromString(
                     body.path("connection_id").asText()
             );
-
         } catch (IllegalArgumentException e) {
-
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
                     "Invalid event identifiers"
@@ -95,72 +81,35 @@ public class NdrEventController {
         }
 
         JsonNode ndr = body.path("ndr");
-        JsonNode ndrIdNode = ndr.path("ndr_id");
+        String ndrId = ndr.path("ndr_id").asText();
 
         if (!ndr.isObject() ||
-                !ndrIdNode.isTextual() ||
-                ndrIdNode.asText().isBlank() ||
-                ndrIdNode.asText().length() > 100) {
-
+                !ndr.path("ndr_id").isTextual() ||
+                ndrId.isBlank() ||
+                ndrId.length() > 100) {
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
                     "Invalid NDR payload"
             );
         }
 
-        String ndrId = ndrIdNode.asText();
-
-        JsonNode attemptNode = ndr.path("attempt_no");
-
-        if (!attemptNode.isIntegralNumber() ||
-                !attemptNode.canConvertToInt() ||
-                attemptNode.asInt() <= 0 ||
-                attemptNode.asInt() > Integer.MAX_VALUE / 100) {
-
-            throw new ResponseStatusException(
-                    HttpStatus.BAD_REQUEST,
-                    "Invalid attempt number"
-            );
-        }
-
-        JsonNode attemptedAtNode =
-                ndr.path("attempted_at");
-
-        if (!attemptedAtNode.isTextual()) {
-
-            throw new ResponseStatusException(
-                    HttpStatus.BAD_REQUEST,
-                    "Invalid attempt timestamp"
-            );
-        }
-
-        try {
-
-            OffsetDateTime.parse(
-                    attemptedAtNode.asText()
-            );
-
-        } catch (DateTimeParseException e) {
-
-            throw new ResponseStatusException(
-                    HttpStatus.BAD_REQUEST,
-                    "Invalid attempt timestamp"
-            );
-        }
-
+        JsonNode attempt = ndr.path("attempt_no");
+        if (!attempt.isIntegralNumber() || !attempt.canConvertToInt()
+                || attempt.asInt() <= 0 || attempt.asInt() > Integer.MAX_VALUE / 100
+                || !ndr.path("attempted_at").isTextual())
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid priority fields");
+        try { OffsetDateTime.parse(ndr.path("attempted_at").asText()); }
+        catch (DateTimeParseException e) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid timestamp"); }
         boolean inserted;
 
         try {
-
             inserted = inboxRepository.save(
                     eventId,
                     connectionId,
                     ndrId,
                     body
             );
-
         } catch (NdrInboxRepository.ConflictingEventException e) {
-
             throw new ResponseStatusException(
                     HttpStatus.CONFLICT,
                     "Conflicting event"

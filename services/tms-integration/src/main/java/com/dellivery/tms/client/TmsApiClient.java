@@ -44,7 +44,7 @@ public class TmsApiClient {
 
         return retryExecutor.execute(() -> {
 
-            rateLimiter.acquire(apiKey);
+            rateLimiter.acquireForPolling(apiKey);
 
             return restClient.get()
                     .uri(uriBuilder -> uriBuilder

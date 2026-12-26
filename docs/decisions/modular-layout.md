@@ -1,0 +1,2 @@
+# Modular layout decision
+Retain the original folders and tested service contracts. AI, NDR and TMS now separate API, orchestration, data access and validation. React has feature components. Existing Flyway files are unchanged. Java JDBC read models are not JPA entities. Provider configuration and full business tests remain required; a health response does not certify them. No live conversational speech recognition is included; Exotel is a consented outbound call/IVR adapter.

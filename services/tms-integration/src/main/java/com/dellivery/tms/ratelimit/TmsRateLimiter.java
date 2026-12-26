@@ -32,6 +32,22 @@ public class TmsRateLimiter {
     }
 
     public void acquire(String apiKey) {
+        acquire(apiKey, LIMIT);
+    }
+
+    public void acquireForPolling(String apiKey) {
+        acquire(apiKey, 20);
+    }
+
+    // Interactive calls do not wait indefinitely behind the poller.
+    public boolean tryAcquire(String apiKey) {
+        Long waitMs=redis.execute(script,List.of("rate:tms:"+fingerprint(apiKey)),
+            String.valueOf(LIMIT),String.valueOf(WINDOW_MS),UUID.randomUUID().toString());
+        if(waitMs==null)throw new IllegalStateException("Rate limiter unavailable");
+        return waitMs==0;
+    }
+
+    private void acquire(String apiKey, int requestLimit) {
 
         String key = "rate:tms:" + fingerprint(apiKey);
 
@@ -40,7 +56,7 @@ public class TmsRateLimiter {
             Long waitMs = redis.execute(
                     script,
                     List.of(key),
-                    String.valueOf(LIMIT),
+                    String.valueOf(requestLimit),
                     String.valueOf(WINDOW_MS),
                     UUID.randomUUID().toString()
             );

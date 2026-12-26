@@ -1,0 +1,139 @@
+name: CI and Container Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: TMS Integration tests
+        run: mvn -B -f services/tms-integration/pom.xml clean test
+
+      - name: NDR Operations tests
+        run: mvn -B -f services/ndr-operations/pom.xml clean test
+
+      - name: Install AI dependencies
+        run: python -m pip install -r services/ai-intelligence/requirements.txt
+
+      - name: Python unit and safety tests
+        run: |
+          for f in tests/unit/test_*.py tests/safety/test_*.py services/ai-intelligence/tests/test_*.py; do
+            python "$f" || exit 1
+          done
+
+      - name: Build React frontend
+        run: npm install --no-audit --no-fund && npm run build
+        working-directory: frontend
+
+  publish:
+    needs: tests
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Login to GitHub Container Registry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io \
+            -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and publish application images
+        run: |
+          set -euo pipefail
+
+          PREFIX="ghcr.io/${GITHUB_REPOSITORY,,}"
+          TMP=$(mktemp -d)
+
+          jq -n --arg commit "$GITHUB_SHA" \
+            '{commit:$commit,images:{}}' > deployment.json
+
+          for SERVICE in tms-integration ndr-operations ai-intelligence frontend; do
+            if [ "$SERVICE" = "frontend" ]; then
+              CONTEXT=frontend
+            else
+              CONTEXT=services/$SERVICE
+            fi
+
+            IMAGE="$PREFIX/$SERVICE"
+
+            docker buildx build \
+              --platform linux/amd64 \
+              --push \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --metadata-file "$TMP/$SERVICE.json" \
+              -t "$IMAGE:$GITHUB_SHA" \
+              "$CONTEXT"
+
+            DIGEST=$(jq -r '."containerimage.digest"' "$TMP/$SERVICE.json")
+
+            [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+
+            jq --arg name "$SERVICE" --arg image "$IMAGE@$DIGEST" \
+              '.images[$name]=$image' \
+              deployment.json > "$TMP/deployment-new.json"
+
+            mv "$TMP/deployment-new.json" deployment.json
+          done
+
+      - name: Publish deployment release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          CURRENT=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" \
+            --jq '.object.sha')
+
+          if [ "$CURRENT" != "$GITHUB_SHA" ]; then
+            echo "Skipping outdated release."
+            exit 0
+          fi
+
+          TAG="deploy-$GITHUB_SHA"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release already exists."
+          else
+            gh release create "$TAG" deployment.json \
+              --target "$GITHUB_SHA" \
+              --title "Dellivery deployment $GITHUB_SHA" \
+              --notes "CI tests passed. Four versioned container images published." \
+              --latest
+          fi

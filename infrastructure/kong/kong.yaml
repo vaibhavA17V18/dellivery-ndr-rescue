@@ -1,0 +1,18 @@
+_format_version: "3.0"
+services:
+  - name: ndr-public
+    url: http://ndr-operations:8080
+    connect_timeout: 5000
+    read_timeout: 180000
+    write_timeout: 10000
+    retries: 0
+    routes:
+      - name: ndr-public-api
+        paths: ["/api"]
+        strip_path: false
+  - name: frontend
+    url: http://frontend:80
+    routes:
+      - name: web
+        paths: ["/"]
+        strip_path: false
