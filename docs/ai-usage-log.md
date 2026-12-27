@@ -51,3 +51,13 @@ AI assisted static inspection, generated remaining proposed service code, migrat
 AI assistance reorganized the integrated release into the original directory structure, extracted executable modules, added tests and a checked installer. The candidate requires full rebuild, integration testing and human review before claiming live completion.
 
 - 26 Dec: AI-assisted full-source assembly and fixes to write-back recovery timing, error diagnostics, address rejection handling and local policy fallback. User-run live address verification remains incomplete; no success fabricated.
+
+
+### 27 December 2026 — Integration, recovery and submission
+
+- ChatGPT assisted troubleshooting HTTPS, Meta webhook verification and business-account subscription, Kubernetes deployment, credential configuration guidance, isolated hosted TMS tests, contextual extraction, recovery-response fixes, policy denial handling, human escalation and documentation.
+- The developer executed deployment and test commands, verified WhatsApp replies on a personal allowlisted test number, independently checked external mock TMS address/reschedule values, and reviewed web-chat behavior.
+- Contextual model tests passed 3/3 and simulated outage checks passed 2/2 in reported user-run output. Some clarification loops persisted; recovery updates were proposed and Python checks were run. No new claim of fully verified natural-language consistency.
+- Anomaly screening was tested with synthetic cases. WhatsApp template acceptance was observed for a generic test template; production registration and delivery-template approval remained incomplete. No claim of messaging all TMS phone numbers.
+- AI assisted drafting this submission documentation and the public browser simulation / live evaluator launch UI. No operator token or provider secret is included in these files. The simulated demo is explicitly separated from the actual AI and TMS path.
+- The developer remains responsible for reviewing the final patch, running CI and confirming the final public deployment, secret scan and independent evaluator access before attesting to the submission requirements.
