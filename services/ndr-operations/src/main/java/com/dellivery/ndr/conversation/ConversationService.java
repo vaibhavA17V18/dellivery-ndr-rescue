@@ -52,6 +52,7 @@ public class ConversationService {
     private final RestClient tms,ai; private final String internal,ops; private final boolean eval;
     private final int reminderMinutes,voiceMinutes;
     @Value("${ANOMALY_AUTO_ENABLED:true}") private boolean anomalyAutoEnabled;
+    @Value("${META_AUTO_ENABLED:false}") private boolean metaAutoEnabled;
     private final ChannelService channels;
     private final String metaVerify,metaSecret;
     private static final ZoneId IST=ZoneId.of("Asia/Kolkata");
@@ -910,11 +911,104 @@ public class ConversationService {
         }
         return Map.of("accepted",true);
     }
+    // At most one open conversation per opted-in test number. Never infer consent from a TMS phone field.
+    private boolean uniqueMetaRecipient(UUID id,String phone){
+        if(!channels.allowed(phone))return false;
+        String normalized=phone.replaceAll("[^0-9]","");
+        var matches=db.queryForList("""
+            SELECT v.id FROM ndr.conversations v JOIN ndr.cases c ON c.id=v.case_id
+            JOIN ndr.shipments s ON s.id=c.shipment_id JOIN ndr.customers u ON u.id=s.customer_id
+            WHERE v.mode IN ('AI','HUMAN') AND NOT u.opted_out AND regexp_replace(u.phone,'[^0-9]','','g')=?
+            LIMIT 2
+            """,normalized);
+        return matches.size()==1&&id.equals(matches.getFirst().get("id"))&&!Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM ndr.customers u WHERE regexp_replace(u.phone,'[^0-9]','','g')=? AND u.opted_out)
+            """,Boolean.class,normalized));
+    }
+    private boolean startMetaOnce(UUID id,Map<String,Object> r){
+        if(!channels.startConfigured()||!"AI".equals(r.get("mode"))||paused(id))return false;
+        String phone=db.queryForObject("SELECT phone FROM ndr.customers WHERE id=?",String.class,r.get("customer_id"));
+        if(!uniqueMetaRecipient(id,phone))return false;
+        UUID caseId=uuid(r.get("case_id"));
+        if(Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM ndr.timeline WHERE case_id=? AND kind IN
+                ('META_TEMPLATE_ATTEMPTED','META_TEMPLATE_ACCEPTED','ANOMALY_META_ATTEMPTED','META_CUSTOMER_MESSAGE'))
+            """,Boolean.class,caseId)))return Boolean.TRUE.equals(db.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM ndr.timeline WHERE case_id=? AND kind='META_TEMPLATE_ACCEPTED')",Boolean.class,caseId));
+        timeline(caseId,"META_TEMPLATE_ATTEMPTED",Map.of());
+        boolean sent=channels.startTemplate(phone);
+        timeline(caseId,sent?"META_TEMPLATE_ACCEPTED":"META_TEMPLATE_NOT_SENT",Map.of());
+        return sent;
+    }
+    @Transactional
+    public void automaticMetaOutreach(){
+        // Opt-in separately from template configuration. Both templates must be ready.
+        if(!metaAutoEnabled||!channels.startConfigured()||!channels.anomalyConfigured())return;
+        for(String phone:channels.testRecipients()){
+            if(Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM ndr.customers WHERE opted_out AND regexp_replace(phone,'[^0-9]','','g')=?)
+                """,Boolean.class,phone)))continue;
+            var active=db.queryForList("""
+                SELECT v.id FROM ndr.conversations v JOIN ndr.cases c ON c.id=v.case_id
+                JOIN ndr.shipments s ON s.id=c.shipment_id JOIN ndr.customers u ON u.id=s.customer_id
+                WHERE v.mode IN ('AI','HUMAN') AND regexp_replace(u.phone,'[^0-9]','','g')=?
+                LIMIT 2
+                """,phone);
+            if(active.size()>1)continue;
+            UUID id;
+            if(active.size()==1)id=uuid(active.getFirst().get("id"));
+            else{
+                var cases=db.queryForList("""
+                    SELECT c.id,c.reason_code,s.status,s.brand_id,b.name AS brand,u.preferred_language
+                    FROM ndr.cases c JOIN ndr.shipments s ON s.id=c.shipment_id
+                    JOIN ndr.brands b ON b.id=s.brand_id JOIN ndr.customers u ON u.id=s.customer_id
+                    WHERE c.status='OPEN' AND NOT u.opted_out AND regexp_replace(u.phone,'[^0-9]','','g')=?
+                      AND NOT EXISTS(SELECT 1 FROM ndr.conversations v WHERE v.case_id=c.id)
+                    ORDER BY c.priority_score DESC,c.attempted_at ASC LIMIT 1 FOR UPDATE OF c SKIP LOCKED
+                    """,phone);
+                if(cases.isEmpty())continue;
+                var c=cases.getFirst();UUID caseId=uuid(c.get("id"));
+                String lang=defaultLang(str(c,"preferred_language"));
+                var cfg=db.queryForList("SELECT languages::text AS languages FROM ndr.brand_config WHERE brand_id=?",c.get("brand_id"));
+                if(!cfg.isEmpty()){
+                    var permitted=json.readTree(str(cfg.getFirst(),"languages"));
+                    boolean found=false;for(JsonNode option:permitted)if(lang.equals(option.asText()))found=true;
+                    if(!found&&permitted.isArray()&&!permitted.isEmpty())lang=defaultLang(permitted.get(0).asText());
+                }
+                ObjectNode draft=json.createObjectNode();draft.put("external_status",str(c,"status"));
+                if("ADDRESS_ISSUE".equals(str(c,"reason_code"))){draft.put("intent","address");draft.put("expected_field","line1");}
+                if(db.update("INSERT INTO ndr.conversations(case_id,language,mode,state) VALUES (?,?,'AI',CAST(? AS JSONB)) ON CONFLICT(case_id) DO NOTHING",caseId,lang,draft.toString())!=1)continue;
+                id=db.queryForObject("SELECT id FROM ndr.conversations WHERE case_id=?",UUID.class,caseId);
+                var r=row(id,true);String anomaly=prepareAnomaly(id,r,draft,lang);
+                message(id,"AGENT",str(c,"brand")+" — "+(anomaly.isBlank()?ConversationText.start(str(c,"reason_code"),lang):anomaly)+" "+ConversationText.say(lang,"choose_language"));
+                db.update("UPDATE ndr.cases SET status='IN_PROGRESS' WHERE id=? AND status='OPEN'",caseId);
+                timeline(caseId,"CONVERSATION_STARTED",Map.of("source","automatic_meta"));
+            }
+            var r=row(id,true);
+            if(!"AI".equals(r.get("mode"))||Boolean.TRUE.equals(r.get("opted_out"))||r.get("last_customer_at")!=null||paused(id))continue;
+            if(Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM ndr.actions WHERE conversation_id=?)",Boolean.class,id)))continue;
+            ObjectNode draft=(ObjectNode)json.readTree(str(r,"state_json"));
+            UUID caseId=uuid(r.get("case_id"));
+            boolean screened=Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM ndr.timeline WHERE case_id=? AND kind IN ('SHIPMENT_ANOMALY_FLAGGED','SHIPMENT_ANOMALY_CHECKED'))
+                """,Boolean.class,caseId));
+            if(!screened&&!draft.path("anomaly_pending").asBoolean(false)){
+                String anomaly=prepareAnomaly(id,r,draft,str(r,"language"));
+                if(!anomaly.isBlank())message(id,"AGENT",anomaly);
+                screened=Boolean.TRUE.equals(db.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM ndr.timeline WHERE case_id=? AND kind IN ('SHIPMENT_ANOMALY_FLAGGED','SHIPMENT_ANOMALY_CHECKED'))
+                    """,Boolean.class,caseId));
+                if(!screened)continue;
+            }
+            if(draft.path("anomaly_pending").asBoolean(false))notifyAnomalyOnce(id,r);
+            else startMetaOnce(id,r);
+        }
+    }
     private boolean notifyAnomalyOnce(UUID id,Map<String,Object> r){
         // Do not send external test traffic without configured approved template AND phone allowlist.
         if(!channels.anomalyConfigured())return false;
         String phone=db.queryForObject("SELECT phone FROM ndr.customers WHERE id=?",String.class,r.get("customer_id"));
-        if(!channels.allowed(phone))return false;
+        if(!uniqueMetaRecipient(id,phone)||paused(id))return false;
         if(Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM ndr.timeline WHERE case_id=? AND kind='ANOMALY_META_ATTEMPTED')",Boolean.class,r.get("case_id"))))
             return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM ndr.timeline WHERE case_id=? AND kind='ANOMALY_META_ACCEPTED')",Boolean.class,r.get("case_id")));
         // Persist attempt in the case audit; no blind retries of ambiguous Meta requests.
@@ -945,6 +1039,12 @@ public class ConversationService {
                 """,alert.path("awb").asText(),brand);
             if(rows.isEmpty())continue;
             var r=rows.getFirst();UUID caseId=uuid(r.get("case_id"));
+            String recipient=db.queryForObject("SELECT phone FROM ndr.customers WHERE id=?",String.class,r.get("customer_id"));
+            if(channels.allowed(recipient)&&Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM ndr.conversations v JOIN ndr.cases c ON c.id=v.case_id
+                    JOIN ndr.shipments s ON s.id=c.shipment_id JOIN ndr.customers u ON u.id=s.customer_id
+                    WHERE v.mode IN ('AI','HUMAN') AND regexp_replace(u.phone,'[^0-9]','','g')=?)
+                """,Boolean.class,recipient.replaceAll("[^0-9]",""))))continue;
             String lang=defaultLang(str(r,"preferred_language"));
             var configs=db.queryForList("SELECT languages::text AS languages FROM ndr.brand_config WHERE brand_id=?",brand);
             if(!configs.isEmpty()){
@@ -1022,13 +1122,11 @@ public class ConversationService {
     public Map<String,Object> notifyMeta(String token,UUID id){
         requireOps(token);var r=row(id,true);
         if(!"AI".equals(r.get("mode"))||Boolean.TRUE.equals(r.get("opted_out")))throw new ResponseStatusException(HttpStatus.CONFLICT);
-        String phone=db.queryForObject("SELECT phone FROM ndr.customers WHERE id=?",String.class,r.get("customer_id"));
         ObjectNode draft=(ObjectNode)json.readTree(str(r,"state_json"));
         if(draft.path("anomaly_pending").asBoolean(false)){
             return Map.of("accepted",notifyAnomalyOnce(id,r));
         }
-        boolean sent=channels.startTemplate(phone);
-        timeline(uuid(r.get("case_id")),sent?"META_TEMPLATE_ACCEPTED":"META_TEMPLATE_NOT_SENT",Map.of());return Map.of("accepted",sent);
+        return Map.of("accepted",startMetaOnce(id,r));
     }
     private boolean paused(UUID id){return new OperatorControl(db).paused(id);}
 }

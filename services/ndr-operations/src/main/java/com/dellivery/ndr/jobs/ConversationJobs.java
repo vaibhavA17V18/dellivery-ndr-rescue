@@ -10,6 +10,8 @@ public class ConversationJobs {
     public void recovery(){conversations.recoverPendingWrite();}
     @Scheduled(fixedDelay=300000,initialDelay=90000)
     public void shipmentAnomalies(){conversations.detectAnomalies();}
+    @Scheduled(fixedDelay=30000,initialDelay=120000)
+    public void metaOutreach(){conversations.automaticMetaOutreach();}
     @Scheduled(fixedDelay=30000,initialDelay=30000)
     public void reminders(){conversations.reminders();}
 }

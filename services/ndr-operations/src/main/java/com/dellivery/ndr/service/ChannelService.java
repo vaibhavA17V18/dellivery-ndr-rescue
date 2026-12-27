@@ -50,6 +50,11 @@ public class ChannelService {
     public boolean voice(String phone){
         return allowed(phone)&&new com.dellivery.ndr.voice.ExotelClient(exotelAccount,exotelKey,exotelToken,exotelHost,exotelCaller,exotelFlow).voice(phone);
     }
+    public List<String> testRecipients(){
+        return Arrays.stream(allow.split(",")).map(s->s.replaceAll("[^0-9]",""))
+            .filter(s->s.matches("[1-9][0-9]{7,14}")).distinct().limit(10).toList();
+    }
+    public boolean startConfigured(){return !metaTemplate.isBlank()&&!metaToken.isBlank()&&!phoneId.isBlank()&&!metaVersion.isBlank();}
     public boolean anomalyConfigured(){return !anomalyTemplate.isBlank()&&!metaToken.isBlank()&&!phoneId.isBlank()&&!metaVersion.isBlank();}
     public boolean anomalyTemplate(String phone){return template(phone,anomalyTemplate,anomalyLanguage);}
     public boolean startTemplate(String phone){return template(phone,metaTemplate,metaLanguage);}
