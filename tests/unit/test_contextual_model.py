@@ -57,6 +57,12 @@ class ContextTests(unittest.TestCase):
         result=checked({"intent":"followup","fields":{"landmark":{"value":s["text"],"evidence":s["text"]}}},s)
         self.assertNotIn("landmark",result)
         self.assertEqual(result["intent"],"followup")
+    def test_grounded_frustration(self):
+        s=self.state("I've already explained this twice")
+        r=checked({"intent":"followup","customer_frustrated":True,"frustration_evidence":"explained this twice"},s)
+        self.assertTrue(r["customer_frustrated"])
+        r=checked({"intent":"followup","customer_frustrated":True,"frustration_evidence":"angry"},s)
+        self.assertNotIn("customer_frustrated",r)
     def test_screenshot_typo(self):
         s=local_parse('rescd ule tommorow'.replace('rescd ule','rescdule'),date(2026,12,26),'hinglish');self.assertEqual(s['intent'],'schedule');self.assertEqual(s['date'],'2026-12-27');self.assertNotIn('slot',s)
     def test_quantity_not_rto(self):

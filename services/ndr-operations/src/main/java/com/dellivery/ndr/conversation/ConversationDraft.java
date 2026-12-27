@@ -26,6 +26,17 @@ final class ConversationDraft {
         }
         return restored;
     }
+    static boolean addressRecoveryTurn(ObjectNode state,String kind){
+        return state.path("address_policy_denied").asBoolean(false)
+            &&Set.of("unknown","clarify","followup","field_invalid","confirm","deny","offtopic").contains(kind);
+    }
+    static void rejectAddress(ObjectNode state){
+        for(String f:List.of("line1","landmark","city","pincode","address_candidate","expected_field",
+            "awaiting_confirmation","confirmation_revision","confirm_address","address_choice",
+            "queued_schedule","semantic_proposal","editing","intent","date","slot"))state.remove(f);
+        state.put("address_policy_denied",true);
+        state.put("clarification_count",0);
+    }
     static String addressSummary(ObjectNode state){
         List<String> values=new ArrayList<>();
         for(String f:ADDRESS){

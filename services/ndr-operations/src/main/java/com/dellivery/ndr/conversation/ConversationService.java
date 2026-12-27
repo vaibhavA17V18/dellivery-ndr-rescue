@@ -206,8 +206,17 @@ public class ConversationService {
         int count=state.path("clarification_count").asInt(0)+1;
         state.put("clarification_count",count);
         state(id,state,lang);
-        if(ConversationSafety.shouldHandoff(count))return handoff(id,caseId,lang,reason);
-        return reply(id,contextualQuestion(state,lang,key));
+        return stalledReply(id,caseId,lang,state,count,contextualQuestion(state,lang,key),reason);
+    }
+    private Map<String,Object> stalledReply(UUID id,UUID caseId,String lang,ObjectNode state,int count,String next,String reason){
+        boolean unhappy=state.path("customer_unhappy").asBoolean(false);
+        boolean offered=state.path("guidance_offered").asBoolean(false);
+        if(RecoveryGuidance.shouldEscalate(count,unhappy,offered))return handoff(id,caseId,lang,reason);
+        if(RecoveryGuidance.offerGuidance(count,unhappy)){
+            state.put("guidance_offered",true);state(id,state,lang);
+            return reply(id,ConversationText.say(lang,"acknowledge_difficulty")+" "+next+" "+ConversationText.say(lang,"offer_human_if_needed"));
+        }
+        return reply(id,next);
     }
     private Map<String,Object> saveQuestion(UUID id,ObjectNode state,String lang,String key){
         state(id,state,lang);return reply(id,contextualQuestion(state,lang,key));
@@ -265,7 +274,7 @@ public class ConversationService {
         try{
             var history=db.queryForList("SELECT actor,text FROM (SELECT id,actor,text FROM ndr.messages WHERE conversation_id=? AND actor IN ('CUSTOMER','AGENT') ORDER BY id DESC LIMIT 10) recent ORDER BY id",id);
             ObjectNode draft=json.createObjectNode();
-            for(String f:List.of("intent","date","slot","line1","landmark","city","pincode","awaiting_confirmation","expected_field","address_choice","address_candidate","queued_schedule","editing"))if(state.hasNonNull(f))draft.set(f,state.get(f));
+            for(String f:List.of("intent","date","slot","line1","landmark","city","pincode","awaiting_confirmation","expected_field","address_choice","address_candidate","queued_schedule","editing","address_policy_denied","denied_action"))if(state.hasNonNull(f))draft.set(f,state.get(f));
             intent=post(ai,"/internal/interpret",Map.of("text",text,"today",LocalDate.now(IST).toString(),"language",lang,"brand_id",r.get("brand_id").toString(),"expected_field",state.path("expected_field").asText(""),"draft",draft,"history",history,"reason_code",str(r,"reason_code")));
         }
         catch(Exception e){
@@ -276,6 +285,7 @@ public class ConversationService {
         }
         state.remove("ai_failures");
         String kind=intent.path("intent").asText("unknown");
+        state.put("customer_unhappy",RecoveryGuidance.frustrated(text,intent.path("customer_frustrated").asBoolean(false)));
         String requested=defaultLang(intent.path("language").asText(lang));
         var configs=db.queryForList("SELECT languages::text AS languages FROM ndr.brand_config WHERE brand_id=?",r.get("brand_id"));
         List<String> permitted=new ArrayList<>(List.of("en","hi","hinglish","ta"));
@@ -300,6 +310,21 @@ public class ConversationService {
         if(kind.equals("quantity_issue"))return handoff(id,caseId,lang,"UNSUPPORTED_ORDER_CHANGE");
         timeline(caseId,"INTENT",Map.of("intent",kind,"policy_refs",intent.path("policy_refs"),"nlu_source",intent.path("nlu_source").asText("local")));
         ObjectNode priorDraft=state.deepCopy();
+        // A yes to an offered alternative starts a fresh proposal, never a mutation.
+        if(state.path("address_policy_denied").asBoolean(false)&&kind.equals("confirm")&&CustomerApproval.classify(text).equals("yes")){
+            String suggested=state.path("suggested_kind").asText("");
+            if(Set.of("schedule","address","refuse").contains(suggested)){
+                ObjectNode selected=json.createObjectNode().put("intent",suggested);
+                if(suggested.equals("schedule")){
+                    selected.put("date",state.path("suggested_date").asText(""));
+                    selected.put("slot",state.path("suggested_slot").asText(""));
+                    selected.put("existing_address_only",true);
+                }
+                kind=suggested;intent=selected;
+            }
+        }
+        if(ConversationDraft.addressRecoveryTurn(state,kind))
+            return policyAlternative(id,r,lang,state,state.path("denied_action").asText("address"),false);
         // Multiple requested details are a durable draft, not competing one-shot intents.
         boolean progress=false;
         boolean wasChoosingAddress=state.path("address_choice").asBoolean(false);
@@ -365,9 +390,25 @@ public class ConversationService {
             for(String f:List.of("date","slot"))if(intent.path(f).isTextual())state.put(f,intent.path(f).asText());
             state(id,state,lang);return reply(id,currentPrompt(state,lang));
         }
+        // Address policy can be assessed without collecting any customer address fields.
+        // The existing final gate still rechecks authorization immediately before a write.
+        boolean addressRequest=kind.equals("address")
+            ||state.path("intent").asText("").equals("address")&&Set.of("confirm","deny","unknown","clarify","followup","field_invalid","offtopic").contains(kind);
+        if(addressRequest){
+            String early=policyDecision(r,"address",json.createObjectNode());
+            if(early.equals("deny"))return policyAlternative(id,r,lang,state,"address",true);
+            if(!early.equals("allow")){
+                state.remove("awaiting_confirmation");state.remove("confirmation_revision");state(id,state,lang);
+                reply(id,ConversationText.say(lang,"policy_review"));
+                return handoff(id,caseId,lang,"BRAND_POLICY_REVIEW");
+            }
+        }
         if(Set.of("schedule","address","prepaid","refuse").contains(kind)){
+            String requestedAction=switch(kind){case "schedule"->"reattempt";case "prepaid"->"payment-mode";case "refuse"->"rto";default->"address";};
+            if(!requestedAction.equals(state.path("denied_action").asText("")))clearPolicyAlternative(state);
             String previous=state.path("intent").asText("");
             if(!previous.isEmpty()&&!previous.equals(kind)){
+                RecoveryGuidance.progress(state);
                 for(String f:List.of("date","slot","line1","landmark","city","pincode","expected_field","awaiting_confirmation","semantic_proposal","confirm_address","address_choice","queued_schedule","address_candidate"))state.remove(f);
             }
             state.put("intent",kind);
@@ -388,22 +429,20 @@ public class ConversationService {
                 }
             }
         }
-        if(progress)state.put("clarification_count",0);
+        if(progress)RecoveryGuidance.progress(state);
         if(intent.path("semantic_only").asBoolean(false))state.put("semantic_proposal",true);
         state(id,state,lang);
         if(kind.equals("refund"))return reply(id,ConversationText.say(lang,"refund"));
         if(kind.equals("followup")){
             int count=state.path("clarification_count").asInt(0)+1;
             state.put("clarification_count",count);state(id,state,lang);
-            if(ConversationSafety.shouldHandoff(count))return handoff(id,caseId,lang,"REPEATED_CLARIFICATION");
-            return reply(id,currentPrompt(state,lang));
+            return stalledReply(id,caseId,lang,state,count,currentPrompt(state,lang),"REPEATED_CLARIFICATION");
         }
         if(kind.equals("offtopic"))return reply(id,ConversationText.say(lang,"redirect"));
         if(kind.equals("clarify")||kind.equals("unknown")||kind.equals("field_invalid")){
             if(state.path("intent").asText("").equals("schedule")){
                 int count=state.path("clarification_count").asInt(0)+1;state.put("clarification_count",count);state(id,state,lang);
-                if(ConversationSafety.shouldHandoff(count))return handoff(id,caseId,lang,"REPEATED_CLARIFICATION");
-                return reply(id,currentPrompt(state,lang));
+                return stalledReply(id,caseId,lang,state,count,currentPrompt(state,lang),"REPEATED_CLARIFICATION");
             }
             return clarifyOrHandoff(id,caseId,lang,state,nextQuestion(state),"REPEATED_CLARIFICATION");
         }
@@ -422,6 +461,9 @@ public class ConversationService {
             else if(state.path("intent").asText("").equals("schedule"))kind="schedule";
             else{
                 if(str(r,"reason_code").equals("ADDRESS_ISSUE")){
+                    String early=policyDecision(r,"address",json.createObjectNode());
+                    if(early.equals("deny"))return policyAlternative(id,r,lang,state,"address",true);
+                    if(!early.equals("allow"))return handoff(id,caseId,lang,"BRAND_POLICY_REVIEW");
                     state.put("intent","address");state.put("expected_field","line1");
                 }else{state.remove("expected_field");state.remove("intent");state(id,state,lang);return reply(id,ConversationText.say(lang,"choose_recovery"));}
                 state(id,state,lang);return reply(id,ConversationText.say(lang,nextQuestion(state)));
@@ -434,7 +476,7 @@ public class ConversationService {
                 if(!validDay(date)||!Set.of("morning","afternoon","evening").contains(slot)){
                     state.remove("awaiting_confirmation");state.put("expected_field",validDay(date)?"slot":"date");
                     int count=progress?0:state.path("clarification_count").asInt(0)+1;state.put("clarification_count",count);state(id,state,lang);
-                    if(!progress&&ConversationSafety.shouldHandoff(count))return handoff(id,caseId,lang,"REPEATED_INVALID_SLOT");
+                    if(!progress)return stalledReply(id,caseId,lang,state,count,schedulePrompt(state,lang),"REPEATED_INVALID_SLOT");
                     return reply(id,schedulePrompt(state,lang));
                 }
                 action="reattempt";payload.put("date",date);payload.put("slot",slot);payload.put("note","Customer requested via NDR Rescue");
@@ -467,6 +509,7 @@ public class ConversationService {
         if(!decision.equals("allow")){
             state.remove("awaiting_confirmation");state(id,state,lang);
             if(decision.equals("deny")){
+                if(action.equals("address"))return policyAlternative(id,r,lang,state,action,true);
                 ObjectNode restored=ConversationDraft.resumeAfterDenied(priorDraft,kind);
                 if(restored!=null){
                     state(id,restored,lang);
@@ -474,11 +517,12 @@ public class ConversationService {
                     String next=restored.path("intent").asText().equals("address")&&restored.path("expected_field").asText("").isBlank()?contextualQuestion(restored,lang,"edit_proposal"):currentPrompt(restored,lang);
                     return reply(id,ConversationText.say(lang,"policy_denied")+" "+next);
                 }
-                return reply(id,ConversationText.say(lang,"policy_denied"));
+                return policyAlternative(id,r,lang,state,action,true);
             }
             reply(id,ConversationText.say(lang,"policy_review"));
             return handoff(id,caseId,lang,"BRAND_POLICY_REVIEW");
         }
+        clearPolicyAlternative(state);
         if(!customerConfirmed){
             state.put("awaiting_confirmation",kind);state.put("confirmation_revision",UUID.randomUUID().toString());state.remove("expected_field");state.remove("editing");state(id,state,lang);
             return reply(id,proposalText(action,payload,lang));
@@ -489,11 +533,61 @@ public class ConversationService {
         JsonNode result=doWrite(id,r,action,payload);
         return finishWrite(id,r,lang,state,actionId,action,payload,result,0);
     }
+    private void clearPolicyAlternative(ObjectNode state){
+        for(String f:List.of("address_policy_denied","address_policy_followups","denied_action","suggested_kind","suggested_date","suggested_slot"))state.remove(f);
+    }
+    private Map<String,Object> policyAlternative(UUID id,Map<String,Object> r,String lang,ObjectNode state,String deniedAction,boolean denied){
+        UUID caseId=uuid(r.get("case_id"));
+        boolean already=state.path("address_policy_denied").asBoolean(false);
+        int followups=state.path("address_policy_followups").asInt(0)+(already?1:0);
+        String preferredDate=state.path("date").asText(""),preferredSlot=state.path("slot").asText("");
+        if(denied){
+            ConversationDraft.rejectAddress(state);
+            state.put("denied_action",deniedAction);
+        }
+        state.put("address_policy_followups",followups);state(id,state,lang);
+        boolean unhappy=state.path("customer_unhappy").asBoolean(false);
+        if(already&&(unhappy||followups>=2))return handoff(id,caseId,lang,"POLICY_ALTERNATIVES_EXHAUSTED");
+        // Offer only a policy-checked alternative. A suggestion is not approval or a write.
+        // Prefer an already requested valid slot; otherwise check one permitted future slot.
+        String suggestion="";
+        for(String f:List.of("suggested_kind","suggested_date","suggested_slot"))state.remove(f);
+        if(!deniedAction.equals("reattempt")&&allowed(uuid(r.get("brand_id")),"reattempt")){
+            LocalDate today=LocalDate.now(IST);
+            LocalDate day=null;String slot=preferredSlot;
+            try{LocalDate candidate=LocalDate.parse(preferredDate);if(DeliverySlot.valid(candidate,today,slot))day=candidate;}catch(Exception ignored){}
+            if(day==null){
+                slot="afternoon";
+                for(int offset=1;offset<=3;offset++)if(DeliverySlot.valid(today.plusDays(offset),today,slot)){day=today.plusDays(offset);break;}
+            }
+            if(day!=null){
+                ObjectNode proposed=json.createObjectNode().put("date",day.toString()).put("slot",slot);
+                if(policyDecision(r,"reattempt",proposed).equals("allow")){
+                    suggestion=ConversationText.say(lang,"suggest_original_slot")+day+" "+slot+".";
+                    state.put("suggested_kind","schedule");state.put("suggested_date",day.toString());state.put("suggested_slot",slot);
+                }
+            }
+        }
+        if(suggestion.isBlank()&&!deniedAction.equals("address")&&str(r,"reason_code").equals("ADDRESS_ISSUE")
+            &&policyDecision(r,"address",json.createObjectNode()).equals("allow")){
+            suggestion=ConversationText.say(lang,"suggest_address");state.put("suggested_kind","address");
+        }
+        if(suggestion.isBlank()&&!deniedAction.equals("rto")&&policyDecision(r,"rto",json.createObjectNode()).equals("allow")){
+            suggestion=ConversationText.say(lang,"suggest_return");state.put("suggested_kind","refuse");
+        }
+        String denial=ConversationText.say(lang,deniedAction.equals("address")?"address_policy_blocked":"policy_denied");
+        if(suggestion.isBlank()){
+            reply(id,denial+" "+ConversationText.say(lang,"no_verified_alternative"));
+            return handoff(id,caseId,lang,"NO_VERIFIED_POLICY_ALTERNATIVE");
+        }
+        state(id,state,lang);
+        timeline(caseId,"POLICY_ALTERNATIVE_OFFERED",Map.of("denied_action",deniedAction,"suggested_kind",state.path("suggested_kind").asText()));
+        return reply(id,denial+" "+(unhappy?ConversationText.say(lang,"acknowledge_difficulty")+" ":"")+suggestion+" "+ConversationText.say(lang,"offer_human_if_needed"));
+    }
     private Map<String,Object> clarifyCombinedOrHandoff(UUID id,UUID caseId,String lang,ObjectNode state){
         int count=state.path("clarification_count").asInt(0)+1;
         state.put("clarification_count",count);state(id,state,lang);
-        if(ConversationSafety.shouldHandoff(count))return handoff(id,caseId,lang,"REPEATED_ADDRESS_CHOICE");
-        return reply(id,combinedPrompt(state,lang));
+        return stalledReply(id,caseId,lang,state,count,combinedPrompt(state,lang),"REPEATED_ADDRESS_CHOICE");
     }
     private String combinedPrompt(ObjectNode state,String lang){
         String location=state.path("address_candidate").asText(state.path("line1").asText(""));
@@ -519,6 +613,7 @@ public class ConversationService {
         return msg+ConversationText.say(lang,"ask_day_only")+" "+String.join(", ",choices)+".";
     }
     private String currentPrompt(ObjectNode state,String lang){
+        if(state.path("address_policy_denied").asBoolean(false))return ConversationText.say(lang,"offer_human_if_needed");
         if(state.path("address_choice").asBoolean(false))return combinedPrompt(state,lang);
         if(state.path("intent").asText("").equals("schedule")&&!state.hasNonNull("awaiting_confirmation"))return schedulePrompt(state,lang);
         return switch(state.path("awaiting_confirmation").asText("")){
