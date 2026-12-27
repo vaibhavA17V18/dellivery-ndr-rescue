@@ -45,6 +45,18 @@ class ContextTests(unittest.TestCase):
         s=self.state('kal bhejo order');s['result']=local_parse(s['text'],date(2026,12,26))
         with patch('app.agents.turn.contextual_enabled',return_value=True),patch('app.agents.turn.contextual_interpret',side_effect=RuntimeError()),patch('app.agents.turn.classify_local',return_value={}):
             self.assertEqual(llm_node(s)['result']['nlu_source'],'local_model_unavailable')
+    def test_pin_correction_after_denial(self):
+        s=self.state("pincode 411041")
+        s["draft"].update(line1="Flat 4",city="Mumbai",landmark="Library",expected_field="pincode")
+        result=checked({"intent":"clarify","fields":{"pincode":{"value":"411041","evidence":"411041"}}},s)
+        self.assertEqual(result["intent"],"address")
+        self.assertEqual(result["pincode"],"411041")
+        self.assertNotIn("city",result)
+    def test_frustration_not_landmark(self):
+        s=self.state("i told you already")
+        result=checked({"intent":"followup","fields":{"landmark":{"value":s["text"],"evidence":s["text"]}}},s)
+        self.assertNotIn("landmark",result)
+        self.assertEqual(result["intent"],"followup")
     def test_screenshot_typo(self):
         s=local_parse('rescd ule tommorow'.replace('rescd ule','rescdule'),date(2026,12,26),'hinglish');self.assertEqual(s['intent'],'schedule');self.assertEqual(s['date'],'2026-12-27');self.assertNotIn('slot',s)
     def test_quantity_not_rto(self):

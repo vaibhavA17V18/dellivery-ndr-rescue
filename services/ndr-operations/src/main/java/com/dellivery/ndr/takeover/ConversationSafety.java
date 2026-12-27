@@ -7,7 +7,7 @@ public final class ConversationSafety {
     private ConversationSafety(){}
     public static final int MAX_CLARIFICATIONS=4;
     private static final Pattern CHAT=Pattern.compile(
-        "\\b(?:bro|buddy|dude|thanks|thank you|please help|already told|already sent|i (?:did|do|have|had|am|was|will|can|cannot|don't|dont)|you (?:did|do|have|said|keep|are|can|should)|what (?:now|next|to|should|do|is|about)|then what|why|how (?:do|can|should)|not working|again and again|same question|human|operator)\\b|^(?:done|ok(?:ay)?|yes|no|sure|correct|fine|great|hello|hi|hey|sorry|haan|nahi|sahi|bas|ho gaya|kar diya|ठीक है|हाँ|नहीं|हो गया|சரி|ஆமாம்|இல்லை)[.! ]*$|क्या करूं|फिर क्या|என்ன செய்வது",
+        "\\b(?:bro|buddy|dude|thanks|thank you|please help|already told|already sent|i told you(?: already)?|i (?:did|do|have|had|am|was|will|can|cannot|don't|dont)|you (?:did|do|have|said|keep|are|can|should)|what (?:now|next|to|should|do|is|about)|then what|why|how (?:do|can|should)|not working|again and again|same question|human|operator)\\b|^(?:done|ok(?:ay)?|yes|no|sure|correct|fine|great|hello|hi|hey|sorry|haan|nahi|sahi|bas|ho gaya|kar diya|ठीक है|हाँ|नहीं|हो गया|சரி|ஆமாம்|இல்லை)[.! ]*$|क्या करूं|फिर क्या|என்ன செய்வது",
         Pattern.CASE_INSENSITIVE|Pattern.UNICODE_CASE|Pattern.UNICODE_CHARACTER_CLASS);
     public static boolean validAddress(String field,String value){
         if(value==null)return false;

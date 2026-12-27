@@ -207,10 +207,15 @@ public class ConversationService {
         state.put("clarification_count",count);
         state(id,state,lang);
         if(ConversationSafety.shouldHandoff(count))return handoff(id,caseId,lang,reason);
-        return reply(id,ConversationText.say(lang,key));
+        return reply(id,contextualQuestion(state,lang,key));
     }
     private Map<String,Object> saveQuestion(UUID id,ObjectNode state,String lang,String key){
-        state(id,state,lang);return reply(id,ConversationText.say(lang,key));
+        state(id,state,lang);return reply(id,contextualQuestion(state,lang,key));
+    }
+    private String contextualQuestion(ObjectNode state,String lang,String key){
+        String known=ConversationDraft.addressSummary(state);
+        if(!state.path("intent").asText("").equals("address")||known.isBlank())return ConversationText.say(lang,key);
+        return ConversationText.say(lang,"draft_known")+known+". "+ConversationText.say(lang,key);
     }
     private String nextQuestion(ObjectNode state){
         return switch(state.path("expected_field").asText("")){
@@ -294,6 +299,7 @@ public class ConversationService {
         if(pending){state(id,state,lang);return reply(id,ConversationText.say(lang,"checking_update"));}
         if(kind.equals("quantity_issue"))return handoff(id,caseId,lang,"UNSUPPORTED_ORDER_CHANGE");
         timeline(caseId,"INTENT",Map.of("intent",kind,"policy_refs",intent.path("policy_refs"),"nlu_source",intent.path("nlu_source").asText("local")));
+        ObjectNode priorDraft=state.deepCopy();
         // Multiple requested details are a durable draft, not competing one-shot intents.
         boolean progress=false;
         boolean wasChoosingAddress=state.path("address_choice").asBoolean(false);
@@ -365,6 +371,11 @@ public class ConversationService {
                 for(String f:List.of("date","slot","line1","landmark","city","pincode","expected_field","awaiting_confirmation","semantic_proposal","confirm_address","address_choice","queued_schedule","address_candidate"))state.remove(f);
             }
             state.put("intent",kind);
+        }
+        if(kind.equals("address")&&intent.path("new_destination").asBoolean(false)&&intent.path("line1").isTextual()
+            &&ConversationSafety.validAddress("line1",intent.path("line1").asText())
+            &&!intent.path("line1").asText().equalsIgnoreCase(state.path("line1").asText(""))){
+            for(String f:List.of("line1","landmark","city","pincode","address_candidate","awaiting_confirmation","confirmation_revision","expected_field"))state.remove(f);
         }
         if(Set.of("address","schedule","confirm").contains(kind)){
             for(String f:List.of("date","slot","line1","landmark","city","pincode")){
@@ -455,7 +466,16 @@ public class ConversationService {
         String decision=policyDecision(r,action,payload);
         if(!decision.equals("allow")){
             state.remove("awaiting_confirmation");state(id,state,lang);
-            if(decision.equals("deny"))return reply(id,ConversationText.say(lang,"policy_denied"));
+            if(decision.equals("deny")){
+                ObjectNode restored=ConversationDraft.resumeAfterDenied(priorDraft,kind);
+                if(restored!=null){
+                    state(id,restored,lang);
+                    timeline(caseId,"DRAFT_RESUMED",Map.of("intent",restored.path("intent").asText()));
+                    String next=restored.path("intent").asText().equals("address")&&restored.path("expected_field").asText("").isBlank()?contextualQuestion(restored,lang,"edit_proposal"):currentPrompt(restored,lang);
+                    return reply(id,ConversationText.say(lang,"policy_denied")+" "+next);
+                }
+                return reply(id,ConversationText.say(lang,"policy_denied"));
+            }
             reply(id,ConversationText.say(lang,"policy_review"));
             return handoff(id,caseId,lang,"BRAND_POLICY_REVIEW");
         }
@@ -506,7 +526,7 @@ public class ConversationService {
             case "schedule" -> ConversationText.say(lang,"confirm_slot")+state.path("date").asText()+" "+state.path("slot").asText();
             case "prepaid" -> ConversationText.say(lang,"confirm_prepaid");
             case "refuse" -> ConversationText.say(lang,"confirm_rto");
-            default -> ConversationText.say(lang,nextQuestion(state));
+            default -> contextualQuestion(state,lang,nextQuestion(state));
         };
     }
     private void clearPending(ObjectNode state){
@@ -553,10 +573,10 @@ public class ConversationService {
             return reply(id,ConversationText.say(lang,"address_rejected"));
         }
         if(status.equals("INVALID_PINCODE")){
-            clearPending(state);state.remove("pincode");state.remove("awaiting_confirmation");state.put("expected_field","pincode");
+            clearPending(state);state.remove("pincode");state.remove("awaiting_confirmation");state.remove("confirmation_revision");state.put("expected_field","pincode");state.put("editing",true);
             int failures=state.path("bad_pin_count").asInt(0)+1;state.put("bad_pin_count",failures);state(id,state,lang);
             if(ConversationSafety.shouldHandoff(failures))return handoff(id,caseId,lang,"REPEATED_INVALID_PINCODE");
-            return reply(id,ConversationText.say(lang,"bad_pin"));
+            return reply(id,contextualQuestion(state,lang,"bad_pin"));
         }
         Instant now=Instant.now(), started;
         try{started=Instant.parse(state.path("pending_action_started").asText(""));}catch(Exception e){started=now;}

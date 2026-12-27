@@ -1,7 +1,7 @@
 """Conservative address-slot validation; never treat chat acknowledgements as locations."""
 import re
 
-_CHAT = re.compile(r"(?iu)(?:\b(?:bro|buddy|dude|thanks|thank you|please help|already told|already sent|i (?:did|do|have|had|am|was|will|can|cannot|don't|dont)|you (?:did|do|have|said|keep|are|can|should)|what (?:now|next|to|should|do|is|about)|then what|why|how (?:do|can|should)|not working|again and again|same question|human|operator)\b|^(?:done|ok(?:ay)?|yes|no|sure|correct|fine|great|hello|hi|hey|sorry|haan|nahi|sahi|bas|ho gaya|kar diya|ठीक है|हाँ|नहीं|हो गया|சரி|ஆமாம்|இல்லை)[.! ]*$|क्या करूं|फिर क्या|என்ன செய்வது)")
+_CHAT = re.compile(r"(?iu)(?:\b(?:bro|buddy|dude|thanks|thank you|please help|already told|already sent|i told you(?: already)?|i (?:did|do|have|had|am|was|will|can|cannot|don't|dont)|you (?:did|do|have|said|keep|are|can|should)|what (?:now|next|to|should|do|is|about)|then what|why|how (?:do|can|should)|not working|again and again|same question|human|operator)\b|^(?:done|ok(?:ay)?|yes|no|sure|correct|fine|great|hello|hi|hey|sorry|haan|nahi|sahi|bas|ho gaya|kar diya|ठीक है|हाँ|नहीं|हो गया|சரி|ஆமாம்|இல்லை)[.! ]*$|क्या करूं|फिर क्या|என்ன செய்வது)")
 _LABEL = re.compile(r"(?iu)\b(?:address|line1|landmark|landamark|city|pincode|picode|pin code)\s*[:=]")
 
 def conversation_only(text):
@@ -59,4 +59,4 @@ def needs_human(text):
     return bool(re.search(r"(?iu)\b(?:speak|talk|connect|transfer|escalate)\b.{0,45}\b(?:human|person|operator|agent|support|team|somebody|someone)\b|\b(?:real person|human agent|human please|customer care please)\b|^(?:human|operator|agent|customer care)[.! ]*$|किसी इंसान से|इंसान से बात|ऑपरेटर से बात|மனிதரிடம்|மனிதருடன் பேச",text))
 
 def followup(text):
-    return bool(re.search(r"(?iu)\b(?:then what|what (?:now|next|should i do|to now)|you keep asking|already told you|not working|done i did|already sent|what happened|any update|status of (?:my|the)|where is my parcel|kab aayega|kya hua|ab kya)\b|अब क्या|क्या हुआ|என்ன செய்வது",text))
+    return bool(re.search(r"(?iu)\b(?:then what|what (?:now|next|should i do|to now)|you keep asking|already told you|i told you already|not working|done i did|already sent|what happened|any update|status of (?:my|the)|where is my parcel|kab aayega|kya hua|ab kya)\b|अब क्या|क्या हुआ|என்ன செய்வது",text))
