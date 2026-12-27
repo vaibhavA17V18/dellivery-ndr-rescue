@@ -12,6 +12,14 @@ def fallback_node(state):
     explicit=explicit_language(text)
     if explicit:return {"result":{"intent":"language_choice","language":explicit}}
     kind=result["intent"]
+    # Context-specific fallback for explicit destination choices only. Never authorize a write.
+    if (state.get("draft") or {}).get("address_choice") and kind not in {"stop","refund","abuse","deny","confirm"} and not needs_human(text):
+        import re
+        choice=text.casefold().strip().rstrip(".!?").replace("’","'")
+        new=re.fullmatch(r"(?:yes[, ]+)?(?:that's (?:my|the) new (?:address|home|place)|that is (?:my|the) new (?:address|home|place)|that's where i live now|i(?:'ve| have) moved there|i moved there|use (?:that location|the new address|my new address)(?: instead)?|correct my address)",choice)
+        old=re.fullmatch(r"(?:no[, ]+)?(?:bring it where you normally do|leave the destination as it was|(?:the|my) original (?:delivery )?address is fine|(?:keep|use) (?:my|the) (?:same|old|existing|original|current) address|reschedule only|no address change)",choice)
+        if new or old:
+            return {"result":{"intent":"address" if new else "schedule","explicit_address_change" if new else "existing_address_only":True,"language":select(text,result["language"],previous)}}
     # Resolve valid short field answers before semantic intent matching.
     candidate=expected_value(expected,text) if expected in {"line1","landmark","city","pincode"} else None
     natural=natural_address(text) if kind in {"unknown","address"} else {}

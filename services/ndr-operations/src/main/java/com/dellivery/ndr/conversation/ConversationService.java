@@ -259,7 +259,7 @@ public class ConversationService {
         try{
             var history=db.queryForList("SELECT actor,text FROM (SELECT id,actor,text FROM ndr.messages WHERE conversation_id=? AND actor IN ('CUSTOMER','AGENT') ORDER BY id DESC LIMIT 10) recent ORDER BY id",id);
             ObjectNode draft=json.createObjectNode();
-            for(String f:List.of("intent","date","slot","line1","landmark","city","pincode","awaiting_confirmation","expected_field","address_choice","queued_schedule","editing"))if(state.hasNonNull(f))draft.set(f,state.get(f));
+            for(String f:List.of("intent","date","slot","line1","landmark","city","pincode","awaiting_confirmation","expected_field","address_choice","address_candidate","queued_schedule","editing"))if(state.hasNonNull(f))draft.set(f,state.get(f));
             intent=post(ai,"/internal/interpret",Map.of("text",text,"today",LocalDate.now(IST).toString(),"language",lang,"brand_id",r.get("brand_id").toString(),"expected_field",state.path("expected_field").asText(""),"draft",draft,"history",history,"reason_code",str(r,"reason_code")));
         }
         catch(Exception e){
@@ -295,6 +295,10 @@ public class ConversationService {
         timeline(caseId,"INTENT",Map.of("intent",kind,"policy_refs",intent.path("policy_refs"),"nlu_source",intent.path("nlu_source").asText("local")));
         // Multiple requested details are a durable draft, not competing one-shot intents.
         boolean progress=false;
+        boolean wasChoosingAddress=state.path("address_choice").asBoolean(false);
+        boolean newAddress=intent.path("explicit_address_change").asBoolean(false);
+        boolean existingAddress=intent.path("existing_address_only").asBoolean(false);
+        boolean discardAddress=false;
         if(kind.equals("combined")){
             for(String f:List.of("date","slot","line1","landmark","city","pincode")){
                 if(!intent.path(f).isTextual())continue;
@@ -319,25 +323,29 @@ public class ConversationService {
                 }else if(!intent.hasNonNull("line1"))state.put("line1",candidate);
             }
             state.remove("awaiting_confirmation");state.remove("expected_field");
-            state.put("clarification_count",0);
-            if(intent.path("explicit_address_change").asBoolean(false)){
+            if(newAddress&&!existingAddress){
+                state.put("clarification_count",0);
                 state.remove("address_choice");state.put("queued_schedule",true);state.put("intent","address");kind="address";progress=true;
+            }else if(existingAddress&&!newAddress){
+                kind="schedule";state.put("address_choice",true);
             }else{
-                state.put("intent","combined");state.put("address_choice",true);state(id,state,lang);return reply(id,combinedPrompt(state,lang));
+                state.put("intent","combined");state.put("address_choice",true);
+                if(wasChoosingAddress)return clarifyCombinedOrHandoff(id,caseId,lang,state);
+                state.put("clarification_count",0);state(id,state,lang);return reply(id,combinedPrompt(state,lang));
             }
         }
         if(state.path("address_choice").asBoolean(false)){
-            if(kind.equals("address")){
-                state.remove("address_choice");state.put("queued_schedule",true);state.put("intent","address");
+            if(!existingAddress&&(kind.equals("address")||newAddress&&Set.of("schedule","unknown","clarify","followup").contains(kind))){
+                state.remove("address_choice");state.put("queued_schedule",true);state.put("intent","address");kind="address";
                 state.remove("expected_field");state.put("clarification_count",0);progress=true;
-            }else if(kind.equals("schedule")){
-                state.remove("address_choice");state.remove("queued_schedule");state.put("intent","schedule");state.put("semantic_proposal",true);
+            }else if(existingAddress&&!newAddress&&Set.of("schedule","address","unknown","clarify","followup").contains(kind)){
+                state.remove("address_choice");state.remove("queued_schedule");state.put("intent","schedule");state.put("semantic_proposal",true);kind="schedule";
                 for(String f:List.of("line1","landmark","city","pincode","address_candidate","expected_field"))state.remove(f);
-                progress=true;
-            }else if(Set.of("confirm","followup","unknown","clarify","field_invalid").contains(kind)){
-                state(id,state,lang);return reply(id,combinedPrompt(state,lang));
-            }else if(kind.equals("deny")){
-                state.remove("address_choice");state.remove("queued_schedule");
+                discardAddress=true;progress=true;
+            }else if(Set.of("confirm","deny","followup","unknown","clarify","field_invalid","schedule","address").contains(kind)){
+                // A new day/time alone does not choose a destination, nor does a bare yes/no.
+                for(String f:List.of("date","slot"))if(intent.path(f).isTextual())state.put(f,intent.path(f).asText());
+                return clarifyCombinedOrHandoff(id,caseId,lang,state);
             }
         }
         if(state.path("queued_schedule").asBoolean(false)&&kind.equals("schedule")&&intent.path("existing_address_only").asBoolean(false)){
@@ -360,6 +368,7 @@ public class ConversationService {
         if(Set.of("address","schedule","confirm").contains(kind)){
             for(String f:List.of("date","slot","line1","landmark","city","pincode")){
                 if(!intent.path(f).isTextual())continue;
+                if(discardAddress&&!Set.of("date","slot").contains(f))continue;
                 String value=intent.path(f).asText().strip();
                 if(Set.of("line1","landmark","city","pincode").contains(f)&&!ConversationSafety.validAddress(f,value))continue;
                 if(!value.equals(state.path(f).asText(""))){
@@ -459,6 +468,12 @@ public class ConversationService {
         JsonNode result=doWrite(id,r,action,payload);
         return finishWrite(id,r,lang,state,actionId,action,payload,result,0);
     }
+    private Map<String,Object> clarifyCombinedOrHandoff(UUID id,UUID caseId,String lang,ObjectNode state){
+        int count=state.path("clarification_count").asInt(0)+1;
+        state.put("clarification_count",count);state(id,state,lang);
+        if(ConversationSafety.shouldHandoff(count))return handoff(id,caseId,lang,"REPEATED_ADDRESS_CHOICE");
+        return reply(id,combinedPrompt(state,lang));
+    }
     private String combinedPrompt(ObjectNode state,String lang){
         String location=state.path("address_candidate").asText(state.path("line1").asText(""));
         String summary=String.join(" ",state.path("date").asText(""),state.path("slot").asText("")).strip();
@@ -494,7 +509,7 @@ public class ConversationService {
         };
     }
     private void clearPending(ObjectNode state){
-        for(String f:List.of("pending_action_id","pending_action_rounds","pending_action_wait","pending_action_started"))state.remove(f);
+        for(String f:List.of("pending_action_id","pending_action_rounds","pending_action_wait","pending_action_started","pending_action_channel"))state.remove(f);
     }
     private Map<String,Object> finishWrite(UUID id,Map<String,Object> r,String lang,ObjectNode state,UUID actionId,String action,JsonNode payload,JsonNode result,int round){
         UUID caseId=uuid(r.get("case_id"));
@@ -603,7 +618,14 @@ public class ConversationService {
         boolean reconcileOnly=!policyDecision(r,action,payload).equals("allow");
         if(action.equals("reattempt")&&!validDay(payload.path("date").asText()))reconcileOnly=true;
         JsonNode result=executeWrite(actionId,r,action,payload,reconcileOnly);
-        finishWrite(id,r,lang,state,actionId,action,payload,result,state.path("pending_action_rounds").asInt(1));
+        boolean metaPending="meta".equals(state.path("pending_action_channel").asText(""));
+        var response=finishWrite(id,r,lang,state,actionId,action,payload,result,state.path("pending_action_rounds").asInt(1));
+        if(metaPending){
+            var updated=row(id,false);
+            String revision=confirmationRevision(updated,json.readTree(str(updated,"state_json")));
+            JsonNode replies=json.valueToTree(response).path("messages");
+            for(JsonNode reply:replies)sendHumanMeta(id,updated,reply.path("text").asText(),replies.size()==1?revision:"");
+        }
     }
     public List<Map<String,Object>> cases(String token,String status,String reason,int page){requireOps(token);return new CaseQueryRepository(db).list(status,reason,page);}
     public Map<String,Object> handoffs(String token){
@@ -873,7 +895,12 @@ public class ConversationService {
             }
             Map<String,Object> response=handle(id,text);
             var updated=row(id,false);
-            String revision=confirmationRevision(updated,json.readTree(str(updated,"state_json")));
+            ObjectNode updatedState=(ObjectNode)json.readTree(str(updated,"state_json"));
+            // Track the source of a newly pending AI action; recovery must reply to the original channel.
+            if(updatedState.hasNonNull("pending_action_id")&&!json.readTree(str(current,"state_json")).hasNonNull("pending_action_id")){
+                updatedState.put("pending_action_channel","meta");state(id,updatedState,str(updated,"language"));
+            }
+            String revision=confirmationRevision(updated,updatedState);
             JsonNode replies=json.valueToTree(response).path("messages");
             for(JsonNode reply:replies){
                 String replyText=reply.path("text").asText();

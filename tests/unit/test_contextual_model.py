@@ -27,6 +27,20 @@ class ContextTests(unittest.TestCase):
         s=self.state();data={'intent':'address','language':'en','fields':{'line1':{'value':'Green Park','evidence':'Green Park'}}}
         with patch('app.llm.contextual.enabled',return_value=True),patch('app.llm.contextual.gemini',return_value={'candidates':[{'content':{'parts':[{'text':json.dumps(data)}]}}]}) as call:
             self.assertEqual(interpret(s)['line1'],'Green Park');self.assertIn('systemInstruction',call.call_args.args[1]);self.assertIn('history',call.call_args.args[1]['contents'][0]['parts'][0]['text'])
+    def test_address_choice_natural_fallback(self):
+        for text, expected, flag in [
+            ("I've moved there", "address", "explicit_address_change"),
+            ("That's where I live now", "address", "explicit_address_change"),
+            ("Bring it where you normally do", "schedule", "existing_address_only"),
+            ("Leave the destination as it was", "schedule", "existing_address_only")]:
+            s=self.state(text);s['draft']['address_choice']=True;s['result']=local_parse(text,date(2026,12,26))
+            with patch('app.agents.turn.contextual_enabled',return_value=False):
+                result=llm_node(s)['result']
+            self.assertEqual(result['intent'],expected);self.assertTrue(result[flag])
+    def test_address_choice_is_not_confirmation(self):
+        s=self.state("yes");s['draft']['address_choice']=True;s['result']=local_parse("yes",date(2026,12,26))
+        result=llm_node(s)['result']
+        self.assertNotIn('explicit_address_change',result);self.assertNotIn('existing_address_only',result)
     def test_model_failure_visible(self):
         s=self.state('kal bhejo order');s['result']=local_parse(s['text'],date(2026,12,26))
         with patch('app.agents.turn.contextual_enabled',return_value=True),patch('app.agents.turn.contextual_interpret',side_effect=RuntimeError()),patch('app.agents.turn.classify_local',return_value={}):
