@@ -1,5 +1,17 @@
 # Dellivery NDR Rescue
 
+## LIVE APPLICATION — OPERATOR TEST LOGIN
+
+Open **https://13-60-169-22.sslip.io** and paste the following token into the operator login field.
+
+### **OPERATOR ACCESS TOKEN**
+
+### **45b123708f4e2eec464a850e96ae0d190b5455a6fd5c5a8f95900c921ce96772**
+
+Select **Open console**.
+
+> Private reviewer copy: contains an active privileged credential. Do not commit to a public repository or its history.
+
 AI-powered recovery of failed cash-on-delivery (COD) shipments, combining contextual customer chat, brand-specific policies, confirmed TMS updates, an operations console and shipment anomaly screening.
 
 - **Repository:** https://github.com/vaibhavA17V18/dellivery-ndr-rescue
@@ -12,9 +24,9 @@ AI-powered recovery of failed cash-on-delivery (COD) shipments, combining contex
 |---|---|---|
 | Public demo | Open live link → **Try Demo** (no login) | Same React console interface, synthetic cases, scripted chat, sample policy settings, human takeover and simulated write-back. Browser-local only. |
 | Live customer evaluation | Open **Live evaluator test (TMS sandbox key)** on the login page; enter an AWB belonging to your authorized sandbox and its API key | Actual backend and AI recovery workflow; confirmed actions may write to that sandbox. Requires evaluation API enabled. |
-| Full live operations console | Enter the operator token obtained privately from the project owner or authorized organizer channel | Actual cases, metrics, brand policies, conversation management, takeover and TMS action audit. |
+| Full live operations console | Enter the operator token shown at the top of this private reviewer copy | Actual cases, metrics, brand policies, conversation management, takeover and TMS action audit. |
 
-The public demo does not use Gemini, send messages or modify the external TMS. It is not evidence of live integration. Use the live evaluator route or the authorized operator console to evaluate those features. API keys and operator credentials are not committed in this public repository. The full operator token is intentionally not embedded in the frontend or README.
+The public demo does not use Gemini, send messages or modify the external TMS. It is not evidence of live integration. Use the live evaluator route or the authorized operator console to evaluate those features. This private reviewer copy contains the active operator token; do not commit it to the public repository.
 
 ### Suggested live walkthrough
 
