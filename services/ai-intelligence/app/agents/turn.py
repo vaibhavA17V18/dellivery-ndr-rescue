@@ -70,6 +70,9 @@ from ..llm.contextual import interpret as contextual_interpret, enabled as conte
 def llm_node(state):
     text=state["text"]
     local=state["result"]
+    from ..guardrails.injection import suspected
+    if suspected(text):
+        return {"result":{"intent":"security_redirect","language":state.get("language","en"),"nlu_source":"guardrail"}}
     explicit=explicit_language(text)
     if explicit or local["intent"] in {"stop","confirm","deny"} or needs_human(text):
         return fallback_node(state)

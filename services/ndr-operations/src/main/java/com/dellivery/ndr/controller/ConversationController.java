@@ -74,6 +74,14 @@ public class ConversationController {
     public Map<String,Object> humanMessage(@RequestHeader(value="X-Ops-Token",required=false)String token,@PathVariable UUID id,@RequestBody JsonNode body){
         return service.humanMessage(token,id,body);
     }
+    @PostMapping("/api/ops/conversations/{id}/resolution")
+    public Map<String,Object> humanResolution(@RequestHeader(value="X-Ops-Token",required=false)String token,@PathVariable UUID id,@RequestBody JsonNode body){
+        return service.humanResolution(token,id,body);
+    }
+    @PostMapping("/api/ops/conversations/{id}/reconcile")
+    public Map<String,Object> humanReconcile(@RequestHeader(value="X-Ops-Token",required=false)String token,@PathVariable UUID id){
+        return service.humanReconcile(token,id);
+    }
     @GetMapping("/api/ops/brands")
     public List<Map<String,Object>> brands(@RequestHeader(value="X-Ops-Token",required=false)String token){
         return service.brands(token);

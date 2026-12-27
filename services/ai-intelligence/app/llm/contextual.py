@@ -20,7 +20,10 @@ def enabled():
 
 def redact(s):
     s=re.sub(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}', '[EMAIL]',str(s))
-    return re.sub(r'(?<!\d)(?:\+?91[- ]?)?[6-9]\d{9}(?!\d)', '[PHONE]',s)
+    s=re.sub(r'(?<!\d)(?:\+?91[- ]?)?[6-9]\d{9}(?!\d)', '[PHONE]',s)
+    s=re.sub(r'(?i)\bDLV[0-9]{7,}\b','[SHIPMENT_ID]',s)
+    s=re.sub(r'(?i)\b(?:bearer\s+|(?:api[_ -]?key|token|password)\s*[:=]\s*)[A-Za-z0-9_.-]{8,}','[SECRET]',s)
+    return re.sub(r'https?://[^\s]+','[LINK]',s)
 
 def build_context(state):
     draft=state.get('draft') or {}

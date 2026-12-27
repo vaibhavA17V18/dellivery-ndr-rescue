@@ -8,6 +8,8 @@ public class ConversationJobs {
     public ConversationJobs(ConversationService conversations){this.conversations=conversations;}
     @Scheduled(fixedDelay=3000,initialDelay=5000)
     public void recovery(){conversations.recoverPendingWrite();}
+    @Scheduled(fixedDelay=300000,initialDelay=90000)
+    public void shipmentAnomalies(){conversations.detectAnomalies();}
     @Scheduled(fixedDelay=30000,initialDelay=30000)
     public void reminders(){conversations.reminders();}
 }

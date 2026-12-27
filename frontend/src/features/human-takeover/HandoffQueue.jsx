@@ -2,6 +2,8 @@ import React,{useState,useEffect} from 'react';
 import {req} from '../../api/client';
 
 const explanations={
+ ANOMALY_CUSTOMER_DISPUTED:'Customer disputed an unusual shipment — review order details',
+ UNSUPPORTED_ORDER_CHANGE:'Customer requested a change not supported by the TMS',
  CUSTOMER_NEEDS_HUMAN:'Customer requested a human',
  REPEATED_CLARIFICATION:'Agent could not understand repeated replies',
  REPEATED_INVALID_ADDRESS:'Address information still unclear',

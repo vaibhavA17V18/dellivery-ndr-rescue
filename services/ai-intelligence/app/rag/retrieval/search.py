@@ -1,15 +1,26 @@
 import re
 from .store import collection
 from ..embeddings.gemini_embeddings import query_embedding
-PATTERNS={
- "payment-mode":r"(?:no|never|not allowed|prohibit)\s+(?:prepaid|payment link|payment mode)",
- "rto":r"(?:no|never|prohibit)\s+(?:rto|returns)",
- "address":r"(?:no|never|prohibit)\s+address\s+(?:changes|updates)",
- "reattempt":r"(?:no|never|prohibit)\s+(?:reattempt|reschedule)"
+ACTION_TERMS={
+ "payment-mode":r"(?:prepaid|payment links?|payment mode|cod.to.prepaid)",
+ "rto":r"(?:rto|returns?|cancell?ations?|cancell?ing)",
+ "address":r"(?:address (?:changes?|updates?|corrections?|modifications?)|chang(?:e|ing) (?:the |delivery )?address)",
+ "reattempt":r"(?:reattempts?|reschedul\w*|delivery (?:date|slot) changes?)",
 }
 def restrictions(documents):
-    text=" ".join(documents).lower()
-    return [action for action,pattern in PATTERNS.items() if re.search(pattern,text)]
+    # Recognize restrictions in both word orders, scoped to a sentence.
+    blocked=set()
+    for doc in documents:
+        for sentence in re.split(r"[.!;\n]",doc.lower()):
+            for action,term in ACTION_TERMS.items():
+                negative=r"(?:no(?!\s+more\s+than)|never|prohibit\w*|forbid\w*|not allowed|not permitted|not supported|cannot|must not|may not|do not|disallow\w*|not authorize\w*)"
+                if re.search(negative+r"[^.!;]{0,35}"+term, sentence) or re.search(term+r"[^.!;]{0,45}"+r"(?:not allowed|not permitted|not supported|prohibited|forbidden|disallowed|must not|cannot)",sentence):
+                    blocked.add(action)
+    return sorted(blocked)
+QUERY={"address":"delivery address correction changes serviceability restrictions",
+       "schedule":"delivery date slot rescheduling reattempt restrictions",
+       "prepaid":"COD prepaid payment link policy", "refuse":"return to origin cancellation refusal policy",
+       "combined":"address and delivery slot changes policy","confirm":"delivery action restrictions and approvals"}
 def retrieve(intent,brand_id):
     col=collection(brand_id)
     count=col.count()
@@ -23,7 +34,7 @@ def retrieve(intent,brand_id):
         raise RuntimeError("Policy index changed or incomplete")
     blocked=restrictions(all_docs)
     try:
-        rec=col.query(query_embeddings=[query_embedding(intent)],n_results=min(count,5))
+        rec=col.query(query_embeddings=[query_embedding(QUERY.get(intent, "delivery policy restrictions"))],n_results=min(count,5))
         ids=(rec.get("ids") or [[]])[0]
         docs=(rec.get("documents") or [[]])[0]
         ordered=sorted(zip(ids,docs),key=lambda pair: not bool(restrictions([pair[1]])))

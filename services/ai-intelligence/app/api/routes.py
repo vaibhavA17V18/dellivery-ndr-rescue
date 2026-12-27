@@ -38,3 +38,20 @@ async def policies(brand_id:str=Form(...),file:UploadFile=File(...),x_internal_t
 def anomaly(body:Scan,x_internal_token:str|None=Header(None)):
     authorize(x_internal_token)
     return scan(body.rows)
+
+@router.post("/internal/policy-decision")
+def policy_decision(body:dict,x_internal_token:str|None=Header(None)):
+    authorize(x_internal_token)
+    from uuid import UUID
+    from ..tools.registry import TOOLS
+    try:
+        brand=str(UUID(body["brand_id"]))
+        return TOOLS["authorize_action"](body["action"],brand,body.get("facts") or {})
+    except Exception:raise HTTPException(503,"Policy decision unavailable")
+
+@router.post("/internal/shipment-anomalies")
+def shipment_anomalies(body:Scan,x_internal_token:str|None=Header(None)):
+    authorize(x_internal_token)
+    from ..ml.shipment_anomaly import scan_shipments
+    if len(body.rows)>2500:raise HTTPException(400,"Too many shipment snapshots")
+    return scan_shipments(body.rows)

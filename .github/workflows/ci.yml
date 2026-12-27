@@ -53,6 +53,10 @@ jobs:
         run: npm install --no-audit --no-fund && npm run build
         working-directory: frontend
 
+      - name: Isolated full-stack integration (synthetic TMS and policy provider)
+        timeout-minutes: 30
+        run: python3 tests/integration/test_mock_end_to_end.py --build
+
   publish:
     needs: tests
 

@@ -15,6 +15,9 @@ import com.dellivery.ndr.brand.BrandConfigurationService;
 import com.dellivery.ndr.takeover.OperatorControl;
 import com.dellivery.ndr.takeover.ConversationSafety;
 import com.dellivery.ndr.actions.ActionIdentity;
+import com.dellivery.ndr.actions.CustomerApproval;
+import com.dellivery.ndr.actions.ConfirmationButton;
+import com.dellivery.ndr.actions.ResolutionTools;
 import com.dellivery.ndr.shipment.DeliverySlot;
 import com.dellivery.ndr.service.RecoveryCaseProcessor;
 import com.dellivery.ndr.service.ConversationText;
@@ -48,6 +51,7 @@ public class ConversationService {
     private final NdrInboxRepository inbox; private final RecoveryCaseProcessor processor;
     private final RestClient tms,ai; private final String internal,ops; private final boolean eval;
     private final int reminderMinutes,voiceMinutes;
+    @Value("${ANOMALY_AUTO_ENABLED:true}") private boolean anomalyAutoEnabled;
     private final ChannelService channels;
     private final String metaVerify,metaSecret;
     private static final ZoneId IST=ZoneId.of("Asia/Kolkata");
@@ -68,7 +72,7 @@ public class ConversationService {
     private String str(Map<String,Object> row,String key){return Objects.toString(row.get(key),"");}
     private Map<String,Object> row(UUID id,boolean lock){
         var list=db.queryForList("""
-           SELECT v.*,v.state::text AS state_json,c.connection_id,c.reason_code,c.ndr_id,s.awb,s.brand_id,
+           SELECT v.*,v.state::text AS state_json,c.connection_id,c.reason_code,c.ndr_id,c.attempt_no,s.awb,s.brand_id,s.status AS shipment_status,s.payment_mode,
            cu.id AS customer_id,cu.opted_out,cu.preferred_language,ad.city,ad.pincode
            FROM ndr.conversations v JOIN ndr.cases c ON c.id=v.case_id
            JOIN ndr.shipments s ON s.id=c.shipment_id JOIN ndr.customers cu ON cu.id=s.customer_id
@@ -126,7 +130,13 @@ public class ConversationService {
         UUID id=db.queryForObject("SELECT id FROM ndr.conversations WHERE case_id=?",UUID.class,caseId);
         if(added==1){
             if(stopped){db.update("UPDATE ndr.conversations SET outcome='opt_out',resolved_at=now() WHERE id=?",id);db.update("UPDATE ndr.cases SET status='CLOSED',resolved_at=now() WHERE id=?",caseId);}
-            else{message(id,"AGENT",raw.path("brand").asText()+" — "+ConversationText.start(raw.path("reason_code").asText(),lang)+" "+ConversationText.say(lang,"choose_language"));db.update("UPDATE ndr.cases SET status='IN_PROGRESS' WHERE id=? AND status='OPEN'",caseId);}
+            else{
+                var r=row(id,true);
+                String anomalyMessage=prepareAnomaly(id,r,initial,lang);
+                message(id,"AGENT",raw.path("brand").asText()+" — "+(anomalyMessage.isBlank()?ConversationText.start(raw.path("reason_code").asText(),lang):anomalyMessage)+" "+ConversationText.say(lang,"choose_language"));
+                if(!anomalyMessage.isBlank()&&!evalRequest)notifyAnomalyOnce(id,r);
+                db.update("UPDATE ndr.cases SET status='IN_PROGRESS' WHERE id=? AND status='OPEN'",caseId);
+            }
             timeline(caseId,"CONVERSATION_STARTED",Map.of("opted_out",stopped));
             for(JsonNode eventNode:shipment.path("timeline"))timeline(caseId,"TMS_"+eventNode.path("event").asText("EVENT"),
                 Map.of("at",eventNode.path("at").asText("")));
@@ -145,11 +155,34 @@ public class ConversationService {
     @Transactional
     public Map<String,Object> evalMessage(UUID id,JsonNode body){requireEval();return handle(id,CustomerTurn.from(body).text());}
     @Transactional
-    public Map<String,Object> chat(UUID id,JsonNode body){return handle(id,CustomerTurn.from(body).text());}
+    public Map<String,Object> chat(UUID id,JsonNode body){
+        var r=row(id,true);
+        if(body.hasNonNull("confirmation_revision")&&!explicitStop(body.path("text").asText())){
+            JsonNode draft=json.readTree(str(r,"state_json"));
+            if(!body.path("confirmation_revision").asText().equals(confirmationRevision(r,draft)))
+                throw new ResponseStatusException(HttpStatus.CONFLICT,"Proposal changed. Review the current confirmation.");
+        }
+        return handle(id,CustomerTurn.from(body).text());
+    }
+    private String confirmationRevision(Map<String,Object> r,JsonNode draft){
+        if("CLOSED".equals(r.get("mode"))||draft.hasNonNull("pending_action_id"))return "";
+        if("HUMAN".equals(r.get("mode"))&&draft.hasNonNull("human_proposal"))
+            return draft.path("human_proposal").path("revision").asText("");
+        if("AI".equals(r.get("mode"))&&draft.path("anomaly_pending").asBoolean(false))return "anomaly";
+        if("AI".equals(r.get("mode"))&&draft.hasNonNull("awaiting_confirmation")){
+            String basis=draft.path("awaiting_confirmation").asText()+"|"+draft.path("date").asText()+"|"+draft.path("slot").asText()+"|"+draft.path("line1").asText()+"|"+draft.path("landmark").asText()+"|"+draft.path("city").asText()+"|"+draft.path("pincode").asText();
+            return draft.path("confirmation_revision").asText(UUID.nameUUIDFromBytes(basis.getBytes(StandardCharsets.UTF_8)).toString());
+        }
+        return "";
+    }
     public Map<String,Object> chatHistory(UUID id){
         var r=row(id,false);JsonNode draft=json.readTree(str(r,"state_json"));
-        String confirmation="AI".equals(r.get("mode"))&&!draft.hasNonNull("pending_action_id")?draft.path("awaiting_confirmation").asText(""):"";
-        return Map.of("mode",r.get("mode"),"language",r.get("language"),"confirmation",confirmation,"outcome",str(r,"outcome"),"messages",db.queryForList("SELECT actor,text,created_at FROM ndr.messages WHERE conversation_id=? AND actor<>'SYSTEM' ORDER BY id",id));
+        String confirmation="";
+        if("AI".equals(r.get("mode"))&&!draft.hasNonNull("pending_action_id"))
+            confirmation=draft.path("anomaly_pending").asBoolean(false)?"anomaly":draft.path("awaiting_confirmation").asText("");
+        if("HUMAN".equals(r.get("mode"))&&draft.hasNonNull("human_proposal"))confirmation="human";
+        boolean writePending="HUMAN".equals(r.get("mode"))&&unresolved(id);
+        return Map.of("mode",r.get("mode"),"language",r.get("language"),"confirmation",confirmation,"confirmation_revision",confirmation.isEmpty()?"":confirmationRevision(r,draft),"write_pending",writePending,"outcome",str(r,"outcome"),"messages",db.queryForList("SELECT actor,text,created_at FROM ndr.messages WHERE conversation_id=? AND actor<>'SYSTEM' ORDER BY id",id));
     }
     private void close(UUID id,UUID caseId,String outcome,boolean rescued){
         db.update("UPDATE ndr.conversations SET mode='CLOSED',outcome=?,resolved_at=now() WHERE id=?",outcome,id);
@@ -184,12 +217,17 @@ public class ConversationService {
             case "pincode"->"ask_pin";case "slot"->"ask_time_only";case "date"->"ask_day_only";default->"clarify_action";
         };
     }
+    private boolean explicitStop(String text){
+        String value=text.strip();
+        return value.matches("(?iu)^(?:please\\s+)?(?:stop|unsubscribe|opt[ -]?out)[.! ]*$|^(?:please\\s+)?stop\\s+(?:contacting|messaging|texting|calling)(?:\\s+me)?[.! ]*$|^(?:please\\s+)?(?:do not|don't|dont)\\s+(?:contact|message|text|call)\\s+me(?:\\s+again)?[.! ]*$")
+            ||value.matches("(?iu)^.*(?:मैसेज बंद|संदेश बंद|दोबारा मैसेज मत|dobara message mat|message mat karo|இனி செய்தி அனுப்பாதீர்கள்|நிறுத்து).*$");
+    }
     private Map<String,Object> handle(UUID id,String text){
         if(text.isBlank()||text.length()>2000)throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         var r=row(id,true);UUID caseId=uuid(r.get("case_id"));String lang=str(r,"language");
         String mode=str(r,"mode");
         ObjectNode state=(ObjectNode)json.readTree(str(r,"state_json"));
-        boolean stop=text.trim().matches("(?iu)^(?:stop|unsubscribe|opt[ -]?out)[.! ]*$|^stop\\s+(?:contacting|messaging|texting|calling)\\b.*$")||text.contains("मैसेज बंद")||text.contains("நிறுத்து");
+        boolean stop=explicitStop(text);
         if(Boolean.TRUE.equals(r.get("opted_out"))||(!stop&&"CLOSED".equals(mode)))return Map.of("messages",List.of());
         message(id,"CUSTOMER",text);db.update("UPDATE ndr.conversations SET last_customer_at=now() WHERE id=?",id);
         timeline(caseId,"CUSTOMER_MESSAGE",Map.of());
@@ -200,7 +238,21 @@ public class ConversationService {
             if(!result.path("success").asBoolean(false))timeline(caseId,"OPT_OUT_WRITE_PENDING",Map.of());
             return reply(id,ConversationText.say(lang,"stop"));
         }
+        if("HUMAN".equals(mode))return handleHumanApproval(id,r,state,text,lang);
         if(!ConversationMode.valueOf(mode).acceptsAutomaticReplies()||paused(id))return Map.of("messages",List.of());
+        if(state.path("anomaly_pending").asBoolean(false)){
+            String approval=CustomerApproval.classify(text);
+            if(approval.equals("yes")){
+                state.remove("anomaly_pending");state.put("anomaly_confirmed",true);state(id,state,lang);
+                timeline(caseId,"ANOMALY_CUSTOMER_CONFIRMED",Map.of());
+                return reply(id,ConversationText.say(lang,"anomaly_accepted"));
+            }
+            if(approval.equals("no")){
+                state.remove("anomaly_pending");state(id,state,lang);
+                return handoff(id,caseId,lang,"ANOMALY_CUSTOMER_DISPUTED");
+            }
+            return reply(id,ConversationText.say(lang,"anomaly_prompt"));
+        }
         boolean pending=state.hasNonNull("pending_action_id")&&unresolved(id);
         if(unresolved(id)&&!pending)return handoff(id,caseId,lang,"TMS_WRITE_UNCONFIRMED");
         JsonNode intent;
@@ -236,6 +288,7 @@ public class ConversationService {
             state.put("clarification_count",0);state(id,state,lang);
             return reply(id,ConversationText.say(lang,"language_changed")+" "+(pending?ConversationText.say(lang,"checking_update"):currentPrompt(state,lang)));
         }
+        if(kind.equals("security_redirect")){timeline(caseId,"PROMPT_INJECTION_BLOCKED",Map.of());state(id,state,lang);return reply(id,ConversationText.say(lang,"injection_blocked"));}
         if(kind.equals("help"))return handoff(id,caseId,lang,"CUSTOMER_NEEDS_HUMAN");
         if(pending){state(id,state,lang);return reply(id,ConversationText.say(lang,"checking_update"));}
         if(kind.equals("quantity_issue"))return handoff(id,caseId,lang,"UNSUPPORTED_ORDER_CHANGE");
@@ -339,7 +392,7 @@ public class ConversationService {
             state.remove("awaiting_confirmation");state.put("clarification_count",0);state.put("editing",true);state(id,state,lang);
             return reply(id,ConversationText.say(lang,proposal.isBlank()?"choose_recovery":"edit_proposal"));
         }
-        boolean customerConfirmed=kind.equals("confirm")&&state.path("awaiting_confirmation").asText("").equals(state.path("intent").asText("none"));
+        boolean customerConfirmed=kind.equals("confirm")&&CustomerApproval.classify(text).equals("yes")&&state.path("awaiting_confirmation").asText("").equals(state.path("intent").asText("none"));
         if(kind.equals("confirm")){
             if(customerConfirmed)kind=state.path("intent").asText(kind);
             else if(!state.path("expected_field").asText("").isEmpty())
@@ -353,10 +406,6 @@ public class ConversationService {
                 state(id,state,lang);return reply(id,ConversationText.say(lang,nextQuestion(state)));
             }
         }
-        if(!customerConfirmed&&Set.of("refuse","prepaid").contains(kind)){
-            state.put("awaiting_confirmation",kind);state(id,state,lang);
-            return reply(id,ConversationText.say(lang,kind.equals("refuse")?"confirm_rto":"confirm_prepaid"));
-        }
         String action;ObjectNode payload=json.createObjectNode();
         switch(kind){
             case "schedule"->{
@@ -367,8 +416,6 @@ public class ConversationService {
                     if(!progress&&ConversationSafety.shouldHandoff(count))return handoff(id,caseId,lang,"REPEATED_INVALID_SLOT");
                     return reply(id,schedulePrompt(state,lang));
                 }
-                if(!customerConfirmed){state.put("awaiting_confirmation","schedule");state.remove("expected_field");state.remove("editing");state(id,state,lang);
-                    return reply(id,ConversationText.say(lang,"confirm_slot")+date+" "+slot);}
                 action="reattempt";payload.put("date",date);payload.put("slot",slot);payload.put("note","Customer requested via NDR Rescue");
             }
             case "address"->{
@@ -387,26 +434,25 @@ public class ConversationService {
                 }
                 // Always show the exact proposed address before any external mutation.
                 state.remove("expected_field");
-                if(!customerConfirmed){
-                    state.put("awaiting_confirmation","address");state(id,state,lang);
-                    return reply(id,ConversationText.say(lang,"confirm_address")+line+", "+landmark+", "+city+", "+pin);
-                }
                 action="address";payload.put("line1",line);payload.put("landmark",landmark);payload.put("city",city);payload.put("pincode",pin);
             }
             case "prepaid"->{action="payment-mode";payload.put("mode","prepaid");}
             case "refuse"->{action="rto";payload.put("reason","Customer explicitly declined or denied order");}
             default->{return clarifyOrHandoff(id,caseId,lang,state,nextQuestion(state),"REPEATED_CLARIFICATION");}
         }
-        if(intent.path("policy_unavailable").asBoolean(false)){
-            int failures=state.path("policy_failures").asInt(0)+1;state.put("policy_failures",failures);
-            state.put("awaiting_confirmation",kind);state(id,state,lang);
-            if(failures>=3)return handoff(id,caseId,lang,"BRAND_POLICY_REVIEW");
-            return reply(id,ConversationText.say(lang,"technical_retry"));
+        try{payload=ResolutionTools.payload(json,action,payload,LocalDate.now(IST));}
+        catch(IllegalArgumentException e){state.remove("awaiting_confirmation");state(id,state,lang);return reply(id,ConversationText.say(lang,"proposal_withdrawn"));}
+        String decision=policyDecision(r,action,payload);
+        if(!decision.equals("allow")){
+            state.remove("awaiting_confirmation");state(id,state,lang);
+            if(decision.equals("deny"))return reply(id,ConversationText.say(lang,"policy_denied"));
+            reply(id,ConversationText.say(lang,"policy_review"));
+            return handoff(id,caseId,lang,"BRAND_POLICY_REVIEW");
         }
-        state.remove("policy_failures");
-        boolean policyBlocked=false;
-        for(JsonNode restriction:intent.path("restricted_actions"))if(restriction.asText().equals(action))policyBlocked=true;
-        if(policyBlocked||!allowed(uuid(r.get("brand_id")),action))return handoff(id,caseId,lang,"BRAND_POLICY_REVIEW");
+        if(!customerConfirmed){
+            state.put("awaiting_confirmation",kind);state.put("confirmation_revision",UUID.randomUUID().toString());state.remove("expected_field");state.remove("editing");state(id,state,lang);
+            return reply(id,proposalText(action,payload,lang));
+        }
         if(paused(id))return Map.of("messages",List.of());
         if(unresolved(id))return handoff(id,caseId,lang,"TMS_WRITE_UNCONFIRMED");
         UUID actionId=ActionIdentity.forPayload(id,action,payload.toString());
@@ -474,12 +520,12 @@ public class ConversationService {
                 state.put("intent","schedule");state.put("semantic_proposal",true);state.put("clarification_count",0);
                 String date=state.path("date").asText(""),slot=state.path("slot").asText("");
                 boolean valid=false;try{valid=DeliverySlot.valid(LocalDate.parse(date),LocalDate.now(IST),slot);}catch(Exception ignored){}
-                if(valid)state.put("awaiting_confirmation","schedule");else state.put("expected_field","slot");
+                if(valid){state.put("awaiting_confirmation","schedule");state.put("confirmation_revision",UUID.randomUUID().toString());}else state.put("expected_field","slot");
                 state(id,state,lang);
                 return reply(id,msg+" "+(valid?ConversationText.say(lang,"confirm_slot")+date+" "+slot:ConversationText.say(lang,"slot_unavailable")+" "+ConversationText.say(lang,"ask_slot")));
             }
             close(id,caseId,outcome,Set.of("reattempt","address_update").contains(outcome));
-            return reply(id,msg);
+            return reply(id,msg+" "+ConversationText.say(lang,"resolution_closed"));
         }
         String status=result.path("status").asText("UNKNOWN");
         if(status.equals("INVALID_ADDRESS")){
@@ -513,6 +559,7 @@ public class ConversationService {
     }
     private JsonNode doWrite(UUID id,Map<String,Object> r,String action,JsonNode payload){
         UUID actionId=ActionIdentity.forPayload(id,action,payload.toString());
+        timeline(uuid(r.get("case_id")),"SHIPMENT_TOOL_CALL",Map.of("action",action,"action_id",actionId));
         db.update("INSERT INTO ndr.actions(id,conversation_id,action_type,payload,status) VALUES (?,?,?,CAST(? AS JSONB),'PENDING') ON CONFLICT(id) DO NOTHING",actionId,id,action,payload.toString());
         return executeWrite(actionId,r,action,payload,false);
     }
@@ -552,13 +599,9 @@ public class ConversationService {
         var r=row(id,true);String lang=str(r,"language"),action=str(job,"action_type");ObjectNode state=(ObjectNode)json.readTree(str(r,"state_json"));
         if(!actionId.toString().equals(state.path("pending_action_id").asText())||paused(id))return;
         // Re-read current policy before repeating a write. Verification is safe even when policy is unavailable.
-        boolean reconcileOnly=!allowed(uuid(r.get("brand_id")),action);
-        try{
-            JsonNode policy=post(ai,"/internal/interpret",Map.of("text","yes","today",LocalDate.now(IST).toString(),"language",lang,"brand_id",r.get("brand_id").toString(),"expected_field",""));
-            if(policy==null||policy.path("policy_unavailable").asBoolean(false))reconcileOnly=true;
-            else for(JsonNode restriction:policy.path("restricted_actions"))if(restriction.asText().equals(action))reconcileOnly=true;
-        }catch(Exception e){reconcileOnly=true;}
         JsonNode payload=json.readTree(str(job,"payload"));
+        boolean reconcileOnly=!policyDecision(r,action,payload).equals("allow");
+        if(action.equals("reattempt")&&!validDay(payload.path("date").asText()))reconcileOnly=true;
         JsonNode result=executeWrite(actionId,r,action,payload,reconcileOnly);
         finishWrite(id,r,lang,state,actionId,action,payload,result,state.path("pending_action_rounds").asInt(1));
     }
@@ -589,7 +632,11 @@ public class ConversationService {
         db.update("INSERT INTO ndr.operator_control(conversation_id,paused) VALUES (?,?) ON CONFLICT(conversation_id) DO UPDATE SET paused=excluded.paused,updated_at=now()",id,"HUMAN".equals(mode));
         if(db.update("UPDATE ndr.conversations SET mode=? WHERE id=? AND mode<>'CLOSED'",mode,id)==0)throw new ResponseStatusException(HttpStatus.CONFLICT);
         db.update("UPDATE ndr.cases SET status=? WHERE id=? AND status NOT IN ('RESOLVED','CLOSED')",mode.equals("AI")?"IN_PROGRESS":"HUMAN_REVIEW",r.get("case_id"));
-        if(mode.equals("AI")){ObjectNode draft=(ObjectNode)json.readTree(str(r,"state_json"));draft.put("clarification_count",0);state(id,draft,str(r,"language"));}
+        if(!mode.equals(str(r,"mode"))){
+            ObjectNode draft=(ObjectNode)json.readTree(str(r,"state_json"));
+            draft.remove("human_proposal");draft.remove("awaiting_confirmation");
+            draft.put("clarification_count",0);state(id,draft,str(r,"language"));
+        }
         timeline(uuid(r.get("case_id")),"OPERATOR_MODE",Map.of("mode",mode));return Map.of("mode",mode);
     }
     @Transactional
@@ -597,7 +644,135 @@ public class ConversationService {
         requireOps(token);var r=row(id,true);String text=body.path("text").asText();
         if(!"HUMAN".equals(r.get("mode"))||Boolean.TRUE.equals(r.get("opted_out")))throw new ResponseStatusException(HttpStatus.CONFLICT);
         if(text.isBlank()||text.length()>2000)throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
-        message(id,"HUMAN",text);timeline(uuid(r.get("case_id")),"OPERATOR_MESSAGE",Map.of());return answer(text);
+        ObjectNode draft=(ObjectNode)json.readTree(str(r,"state_json"));
+        if(draft.hasNonNull("human_proposal")){
+            draft.remove("human_proposal");state(id,draft,str(r,"language"));
+            String withdrawn=ConversationText.say(str(r,"language"),"proposal_withdrawn");
+            reply(id,withdrawn);sendHumanMeta(id,r,withdrawn);
+        }
+        message(id,"HUMAN",text);timeline(uuid(r.get("case_id")),"OPERATOR_MESSAGE",Map.of());sendHumanMeta(id,r,text);return answer(text);
+    }
+    // Both AI and operator use the same brand gate. A provider outage is never permission.
+    private String policyDecision(Map<String,Object> r,String action,JsonNode payload){
+        if(action.equals("opt-out"))return "allow";
+        if(!allowed(uuid(r.get("brand_id")),action)){
+            timeline(uuid(r.get("case_id")),"POLICY_DECISION",Map.of("action",action,"decision","deny","source","brand_config"));
+            return "deny";
+        }
+        try{
+            Map<String,Object> facts=new LinkedHashMap<>();
+            facts.put("shipment_status",str(r,"shipment_status"));facts.put("payment_mode",str(r,"payment_mode"));
+            facts.put("attempt_no",r.get("attempt_no"));
+            if(action.equals("reattempt")){
+                facts.put("slot",payload.path("slot").asText());
+                try{facts.put("days_ahead",java.time.temporal.ChronoUnit.DAYS.between(LocalDate.now(IST),LocalDate.parse(payload.path("date").asText())));}catch(Exception e){return "review";}
+            }
+            JsonNode result=post(ai,"/internal/policy-decision",Map.of("action",action,"brand_id",r.get("brand_id").toString(),"facts",facts));
+            String decision=result.path("decision").asText("review");
+            var marker=db.queryForList("SELECT required_chunks,status FROM ndr.brand_policy_index_state WHERE brand_id=?",r.get("brand_id"));
+            if(!marker.isEmpty()&&(!"READY".equals(marker.getFirst().get("status"))||result.path("chunk_count").asInt(-1)<((Number)marker.getFirst().get("required_chunks")).intValue()))decision="review";
+            if(!Set.of("allow","deny","review").contains(decision))decision="review";
+            timeline(uuid(r.get("case_id")),"POLICY_DECISION",Map.of("action",action,"decision",decision,"policy_refs",result.path("policy_refs")));
+            return decision;
+        }catch(Exception e){
+            timeline(uuid(r.get("case_id")),"POLICY_DECISION",Map.of("action",action,"decision","review","source","unavailable"));
+            return "review";
+        }
+    }
+    private void requireHuman(Map<String,Object> r){
+        if(!"HUMAN".equals(r.get("mode"))||Boolean.TRUE.equals(r.get("opted_out")))throw new ResponseStatusException(HttpStatus.CONFLICT,"Human conversation required");
+    }
+    private String proposalText(String action,JsonNode payload,String lang){
+        return switch(action){
+            case "address"->ConversationText.say(lang,"confirm_address")+String.join(", ",payload.path("line1").asText(),payload.path("landmark").asText(),payload.path("city").asText(),payload.path("pincode").asText());
+            case "reattempt"->ConversationText.say(lang,"confirm_slot")+payload.path("date").asText()+" "+payload.path("slot").asText();
+            case "rto"->ConversationText.say(lang,"confirm_rto");
+            case "payment-mode"->ConversationText.say(lang,"confirm_prepaid");
+            default->throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        };
+    }
+    @Transactional
+    public Map<String,Object> humanResolution(String token,UUID id,JsonNode body){
+        requireOps(token);var r=row(id,true);requireHuman(r);
+        if(unresolved(id))throw new ResponseStatusException(HttpStatus.CONFLICT,"Verify existing TMS action first");
+        String action=body.path("action").asText();
+        ObjectNode payload;
+        try{payload=ResolutionTools.payload(json,action,body.path("payload"),LocalDate.now(IST));}
+        catch(IllegalArgumentException e){throw new ResponseStatusException(HttpStatus.BAD_REQUEST,e.getMessage());}
+        ObjectNode draft=(ObjectNode)json.readTree(str(r,"state_json"));
+        if(draft.hasNonNull("human_proposal"))throw new ResponseStatusException(HttpStatus.CONFLICT,"Withdraw previous proposal via operator message before proposing again");
+        String decision=policyDecision(r,action,payload);
+        if(!decision.equals("allow")){
+            String notice=ConversationText.say(str(r,"language"),decision.equals("deny")?"policy_denied":"policy_review");
+            reply(id,notice);sendHumanMeta(id,r,notice);
+            return Map.of("accepted",false,"decision",decision);
+        }
+        ObjectNode proposal=json.createObjectNode();proposal.put("action",action);proposal.put("revision",UUID.randomUUID().toString());proposal.set("payload",payload);
+        proposal.put("keep_open",action.equals("address")&&body.path("keep_open").asBoolean(false));
+        draft.remove("awaiting_confirmation");draft.remove("queued_schedule");draft.set("human_proposal",proposal);
+        state(id,draft,str(r,"language"));
+        timeline(uuid(r.get("case_id")),"HUMAN_PROPOSED_RESOLUTION",Map.of("action",action));
+        String summary=proposalText(action,payload,str(r,"language"));
+        message(id,"HUMAN",summary);
+        // Web chat always receives the proposal. Meta free text only within the existing allowlist and active customer window.
+        sendHumanMeta(id,r,summary,proposal.path("revision").asText());
+        return Map.of("accepted",true,"messages",List.of(Map.of("text",summary)));
+    }
+    private void sendHumanMeta(UUID id,Map<String,Object> r,String text){sendHumanMeta(id,r,text,"");}
+    private void sendHumanMeta(UUID id,Map<String,Object> r,String text,String revision){
+        // A recent inbound Meta receipt must belong to this conversation. Without that evidence do not send free text.
+        if(!Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM ndr.timeline WHERE case_id=? AND kind='META_CUSTOMER_MESSAGE' AND created_at>now()-interval '24 hours')
+            """,Boolean.class,r.get("case_id"))))return;
+        String phone=db.queryForObject("SELECT phone FROM ndr.customers WHERE id=?",String.class,r.get("customer_id"));
+        boolean sent=revision.isBlank()?channels.meta(phone,text):channels.metaProposal(phone,text,id,revision);
+        timeline(uuid(r.get("case_id")),sent?"META_REPLY_ACCEPTED":"META_REPLY_NOT_SENT",Map.of());
+    }
+    private Map<String,Object> handleHumanApproval(UUID id,Map<String,Object> r,ObjectNode draft,String text,String lang){
+        if(!draft.hasNonNull("human_proposal"))return Map.of("messages",List.of());
+        String approval=CustomerApproval.classify(text);JsonNode proposal=draft.path("human_proposal");
+        if(!approval.equals("yes")){
+            draft.remove("human_proposal");state(id,draft,lang);
+            timeline(uuid(r.get("case_id")),"HUMAN_PROPOSAL_EDIT_REQUESTED",Map.of());
+            return reply(id,ConversationText.say(lang,"edit_proposal"));
+        }
+        String action=proposal.path("action").asText();ObjectNode payload;
+        try{payload=ResolutionTools.payload(json,action,proposal.path("payload"),LocalDate.now(IST));}
+        catch(IllegalArgumentException e){
+            draft.remove("human_proposal");state(id,draft,lang);return reply(id,ConversationText.say(lang,"proposal_withdrawn"));
+        }
+        if(unresolved(id))return reply(id,ConversationText.say(lang,"pending"));
+        String decision=policyDecision(r,action,payload);
+        if(!decision.equals("allow")){
+            draft.remove("human_proposal");state(id,draft,lang);return reply(id,ConversationText.say(lang,decision.equals("deny")?"policy_denied":"policy_review"));
+        }
+        boolean keepOpen=proposal.path("keep_open").asBoolean(false);
+        draft.remove("human_proposal");draft.put("human_keep_open",keepOpen);state(id,draft,lang);
+        timeline(uuid(r.get("case_id")),"HUMAN_CUSTOMER_CONFIRMED",Map.of("action",action));
+        return finishHumanWrite(id,r,draft,action,payload,doWrite(id,r,action,payload),lang);
+    }
+    private Map<String,Object> finishHumanWrite(UUID id,Map<String,Object> r,ObjectNode draft,String action,JsonNode payload,JsonNode result,String lang){
+        if(!result.path("success").asBoolean(false)){
+            state(id,draft,lang);
+            return reply(id,ConversationText.say(lang,Set.of("FAILED","INVALID_PINCODE","INVALID_ADDRESS").contains(result.path("status").asText())?"human_write_failed":"pending"));
+        }
+        boolean keepOpen=(draft.path("human_keep_open").asBoolean(false)||draft.path("queued_schedule").asBoolean(false))&&action.equals("address");
+        draft.remove("human_keep_open");draft.remove("human_proposal");draft.remove("queued_schedule");draft.remove("awaiting_confirmation");clearPending(draft);state(id,draft,lang);
+        if(keepOpen)return reply(id,ConversationText.say(lang,"address_done")+" "+String.join(", ",payload.path("line1").asText(),payload.path("landmark").asText(),payload.path("city").asText(),payload.path("pincode").asText())+" "+ConversationText.say(lang,"human_continue"));
+        return finishWrite(id,r,lang,draft,ActionIdentity.forPayload(id,action,payload.toString()),action,payload,result,0);
+    }
+    @Transactional
+    public Map<String,Object> humanReconcile(String token,UUID id){
+        requireOps(token);var r=row(id,true);requireHuman(r);
+        var rows=db.queryForList("SELECT id,action_type,payload::text AS payload FROM ndr.actions WHERE conversation_id=? AND action_type<>'opt-out' AND status IN ('PENDING','UNKNOWN') ORDER BY created_at",id);
+        if(rows.size()!=1)throw new ResponseStatusException(HttpStatus.CONFLICT,"Exactly one unresolved action is required");
+        var job=rows.getFirst();String action=str(job,"action_type");JsonNode payload=json.readTree(str(job,"payload"));
+        ObjectNode draft=(ObjectNode)json.readTree(str(r,"state_json"));
+        // Only GET verification: never reissue an uncertain mutation from the review queue.
+        JsonNode result=executeWrite(uuid(job.get("id")),r,action,payload,true);
+        var response=finishHumanWrite(id,r,draft,action,payload,result,str(r,"language"));
+        if(result.path("success").asBoolean(false))sendHumanMeta(id,r,((Map<?,?>)((List<?>)response.get("messages")).getFirst()).get("text").toString());
+        return response;
     }
     public List<Map<String,Object>> brands(String token){requireOps(token);return new BrandConfigurationService(db).brands();}
     public Map<String,Object> brand(String token,UUID id,JsonNode body){requireOps(token);return new BrandConfigurationService(db).brand(id,body);}
@@ -641,12 +816,18 @@ public class ConversationService {
         requireOps(token);
         if(!Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM ndr.brands WHERE id=?)",Boolean.class,id)))throw new ResponseStatusException(HttpStatus.NOT_FOUND);
         if(file.getSize()>5_000_000)throw new ResponseStatusException(HttpStatusCode.valueOf(413));
+        // Persist the requirement before indexing. Failed or incomplete upload cannot silently allow actions.
+        db.update("INSERT INTO ndr.brand_policy_index_state(brand_id,status) VALUES (?, 'PENDING') ON CONFLICT(brand_id) DO UPDATE SET status='PENDING',updated_at=now()",id);
         try{
             var form=new LinkedMultiValueMap<String,Object>();form.add("brand_id",id.toString());
             var resource=new ByteArrayResource(file.getBytes()){public String getFilename(){return "policy";}};
             var headers=new HttpHeaders();headers.setContentType(MediaType.parseMediaType(Objects.toString(file.getContentType(),"application/octet-stream")));
             form.add("file",new HttpEntity<>(resource,headers));
-            return ai.post().uri("/internal/policies").contentType(MediaType.MULTIPART_FORM_DATA).body(form).retrieve().body(JsonNode.class);
+            JsonNode result=ai.post().uri("/internal/policies").contentType(MediaType.MULTIPART_FORM_DATA).body(form).retrieve().body(JsonNode.class);
+            int chunks=result.path("chunk_count").asInt(0);
+            if(chunks<1)throw new IllegalStateException("Policy index empty");
+            db.update("UPDATE ndr.brand_policy_index_state SET status='READY',required_chunks=greatest(required_chunks,?),updated_at=now() WHERE brand_id=?",chunks,id);
+            return result;
         }catch(Exception ex){throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,"Policy indexing failed");}
     }
     public String metaVerify(String mode,String verify,String challenge){
@@ -662,6 +843,9 @@ public class ConversationService {
         JsonNode root=json.readTree(raw);
         for(JsonNode entry:root.path("entry"))for(JsonNode change:entry.path("changes"))for(JsonNode m:change.path("value").path("messages")){
             String phone=m.path("from").asText(),text=m.path("text").path("body").asText(),mid=m.path("id").asText();
+            if(text.isBlank())text=m.path("button").path("text").asText();
+            String buttonId=m.path("interactive").path("button_reply").path("id").asText("");
+            if(text.isBlank())text=m.path("interactive").path("button_reply").path("title").asText();
             if(!channels.allowed(phone)||text.isBlank()||mid.isBlank())continue;
             var matches=db.queryForList("""
               SELECT v.id,v.case_id FROM ndr.conversations v JOIN ndr.cases c ON c.id=v.case_id
@@ -670,22 +854,136 @@ public class ConversationService {
               ORDER BY v.created_at DESC LIMIT 2
               """,phone);
             if(matches.size()!=1)continue;
-            UUID id=uuid(matches.getFirst().get("id"));row(id,true);
+            UUID id=uuid(matches.getFirst().get("id"));var current=row(id,true);
             int inserted=db.update("INSERT INTO ndr.channel_receipts(provider,message_id) VALUES ('meta',?) ON CONFLICT DO NOTHING",mid);
             if(inserted==0)continue;
+            timeline(uuid(matches.getFirst().get("case_id")),"META_CUSTOMER_MESSAGE",Map.of());
+            if(m.path("type").asText().equals("button")&&!json.readTree(str(current,"state_json")).path("anomaly_pending").asBoolean(false)){
+                timeline(uuid(current.get("case_id")),"STALE_META_CONFIRMATION",Map.of());
+                continue;
+            }
+            if(m.path("type").asText().equals("interactive")||!buttonId.isBlank()){
+                var draft=json.readTree(str(current,"state_json"));
+                text=ConfirmationButton.answer(buttonId,id,confirmationRevision(current,draft));
+                if(text.isBlank()){
+                    timeline(uuid(current.get("case_id")),"STALE_META_CONFIRMATION",Map.of());
+                    channels.meta(phone,ConversationText.say(str(current,"language"),"proposal_withdrawn"));
+                    continue;
+                }
+            }
             Map<String,Object> response=handle(id,text);
-            for(JsonNode reply:json.valueToTree(response).path("messages")){
-                boolean sent=channels.meta(phone,reply.path("text").asText());
+            var updated=row(id,false);
+            String revision=confirmationRevision(updated,json.readTree(str(updated,"state_json")));
+            JsonNode replies=json.valueToTree(response).path("messages");
+            for(JsonNode reply:replies){
+                String replyText=reply.path("text").asText();
+                boolean sent=revision.isBlank()||replies.size()!=1?channels.meta(phone,replyText):channels.metaProposal(phone,replyText,id,revision);
                 timeline(uuid(matches.getFirst().get("case_id")),sent?"META_REPLY_ACCEPTED":"META_REPLY_NOT_SENT",Map.of());
             }
         }
         return Map.of("accepted",true);
     }
+    private boolean notifyAnomalyOnce(UUID id,Map<String,Object> r){
+        // Do not send external test traffic without configured approved template AND phone allowlist.
+        if(!channels.anomalyConfigured())return false;
+        String phone=db.queryForObject("SELECT phone FROM ndr.customers WHERE id=?",String.class,r.get("customer_id"));
+        if(!channels.allowed(phone))return false;
+        if(Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM ndr.timeline WHERE case_id=? AND kind='ANOMALY_META_ATTEMPTED')",Boolean.class,r.get("case_id"))))
+            return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM ndr.timeline WHERE case_id=? AND kind='ANOMALY_META_ACCEPTED')",Boolean.class,r.get("case_id")));
+        // Persist attempt in the case audit; no blind retries of ambiguous Meta requests.
+        timeline(uuid(r.get("case_id")),"ANOMALY_META_ATTEMPTED",Map.of());
+        boolean sent=channels.anomalyTemplate(phone);
+        timeline(uuid(r.get("case_id")),sent?"ANOMALY_META_ACCEPTED":"ANOMALY_META_NOT_CONFIRMED",Map.of());
+        return sent;
+    }
+    @Transactional
+    public void detectAnomalies(){
+        if(!anomalyAutoEnabled)return;
+        // Do not generate new conversations for already resolved cases, opted-out customers, or cases with a conversation.
+        JsonNode result;
+        try{result=post(ai,"/internal/shipment-anomalies",Map.of("rows",anomalyRows(null,"")));}
+        catch(Exception e){return;}
+        int created=0;
+        for(JsonNode alert:result.path("alerts")){
+            if(created>=10)break;
+            UUID brand;
+            try{brand=UUID.fromString(alert.path("brand").asText());}catch(IllegalArgumentException e){continue;}
+            var rows=db.queryForList("""
+                SELECT c.id AS case_id,s.awb,s.brand_id,cu.id AS customer_id,cu.preferred_language,b.name AS brand
+                FROM ndr.cases c JOIN ndr.shipments s ON s.id=c.shipment_id
+                JOIN ndr.customers cu ON cu.id=s.customer_id JOIN ndr.brands b ON b.id=s.brand_id
+                WHERE s.awb=? AND s.brand_id=? AND c.status='OPEN' AND NOT cu.opted_out
+                  AND NOT EXISTS(SELECT 1 FROM ndr.conversations v WHERE v.case_id=c.id)
+                ORDER BY c.attempted_at DESC LIMIT 1 FOR UPDATE OF c SKIP LOCKED
+                """,alert.path("awb").asText(),brand);
+            if(rows.isEmpty())continue;
+            var r=rows.getFirst();UUID caseId=uuid(r.get("case_id"));
+            String lang=defaultLang(str(r,"preferred_language"));
+            var configs=db.queryForList("SELECT languages::text AS languages FROM ndr.brand_config WHERE brand_id=?",brand);
+            if(!configs.isEmpty()){
+                var permitted=json.readTree(str(configs.getFirst(),"languages"));
+                boolean found=false;for(JsonNode option:permitted)if(lang.equals(option.asText()))found=true;
+                if(!found&&permitted.isArray()&&!permitted.isEmpty())lang=defaultLang(permitted.get(0).asText());
+            }
+            ObjectNode draft=json.createObjectNode();draft.put("anomaly_pending",true);draft.set("anomaly_reasons",alert.path("reasons"));
+            int inserted=db.update("INSERT INTO ndr.conversations(case_id,mode,language,state) VALUES (?, 'AI', ?, CAST(? AS JSONB)) ON CONFLICT(case_id) DO NOTHING",caseId,lang,draft.toString());
+            if(inserted==0)continue;
+            UUID id=db.queryForObject("SELECT id FROM ndr.conversations WHERE case_id=?",UUID.class,caseId);
+            int quantity=alert.path("details").path("identical_quantity").asInt(0);
+            message(id,"AGENT",str(r,"brand")+" — "+(quantity>=5?ConversationText.say(lang,"anomaly_quantity")+" "+quantity+". ":"")+ConversationText.say(lang,"anomaly_prompt"));
+            db.update("UPDATE ndr.cases SET status='IN_PROGRESS' WHERE id=? AND status='OPEN'",caseId);
+            timeline(caseId,"SHIPMENT_ANOMALY_FLAGGED",Map.of("reasons",alert.path("reasons"),"source","scheduled_scan"));
+            notifyAnomalyOnce(id,r);
+            created++;
+        }
+    }
+    private List<Map<String,Object>> anomalyRows(UUID brand,String target){
+        // Distinct shipments; same brand and customer IDs are local pseudonyms, not phone/name.
+        var rows=db.queryForList("""
+          SELECT s.awb,b.id::text AS brand_key,b.name AS brand,s.customer_id::text AS customer_id,
+          s.items::text AS items_json,s.cod_amount,latest.attempt_no,latest.pincode,
+          latest.attempted_at::text AS attempted_at
+          FROM ndr.shipments s JOIN ndr.brands b ON b.id=s.brand_id
+          JOIN LATERAL (SELECT c.attempt_no,c.attempted_at,a.pincode FROM ndr.cases c
+            JOIN ndr.addresses a ON a.id=c.address_id WHERE c.shipment_id=s.id
+            ORDER BY c.attempted_at DESC LIMIT 1) latest ON true
+          WHERE (CAST(? AS uuid) IS NULL OR s.brand_id=CAST(? AS uuid))
+          ORDER BY (s.awb=?) DESC,latest.attempted_at DESC LIMIT 2500
+          """,brand,brand,target);
+        List<Map<String,Object>> safe=new ArrayList<>();
+        for(var row:rows){
+            Map<String,Object> copy=new LinkedHashMap<>(row);
+            copy.put("brand",row.get("brand_key"));copy.remove("brand_key");
+            copy.put("items",json.readTree(str(row,"items_json")));copy.remove("items_json");
+            // Retain only region prefix for geographic comparison.
+            String pin=str(row,"pincode");copy.put("pincode",pin.length()>=3?pin.substring(0,3):"");
+            safe.add(copy);
+        }
+        return safe;
+    }
+    private String prepareAnomaly(UUID id,Map<String,Object> r,ObjectNode draft,String lang){
+        try{
+            JsonNode result=post(ai,"/internal/shipment-anomalies",Map.of("rows",anomalyRows(uuid(r.get("brand_id")),str(r,"awb"))));
+            for(JsonNode alert:result.path("alerts"))if(str(r,"awb").equals(alert.path("awb").asText())){
+                draft.put("anomaly_pending",true);draft.set("anomaly_reasons",alert.path("reasons"));state(id,draft,lang);
+                timeline(uuid(r.get("case_id")),"SHIPMENT_ANOMALY_FLAGGED",Map.of("reasons",alert.path("reasons")));
+                int count=alert.path("details").path("identical_quantity").asInt(0);
+                return (count>=5?ConversationText.say(lang,"anomaly_quantity")+" "+count+". ":"")+ConversationText.say(lang,"anomaly_prompt");
+            }
+            timeline(uuid(r.get("case_id")),"SHIPMENT_ANOMALY_CHECKED",Map.of("flagged",false));
+        }catch(Exception e){timeline(uuid(r.get("case_id")),"SHIPMENT_ANOMALY_UNAVAILABLE",Map.of());}
+        return "";
+    }
     public JsonNode anomalies(String token){
         requireOps(token);
-        var rows=db.queryForList("SELECT b.name AS brand,count(*) AS count,avg(c.attempt_no) AS avg_attempt FROM ndr.cases c JOIN ndr.shipments s ON s.id=c.shipment_id JOIN ndr.brands b ON b.id=s.brand_id GROUP BY b.id,b.name");
-        try{return post(ai,"/internal/anomalies",Map.of("rows",rows));}
-        catch(Exception e){throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,"Anomaly scan unavailable");}
+        try{
+            ObjectNode result=(ObjectNode)post(ai,"/internal/shipment-anomalies",Map.of("rows",anomalyRows(null,"")));
+            for(JsonNode alert:result.path("alerts")){
+                var names=db.queryForList("SELECT name FROM ndr.brands WHERE id=?",UUID.fromString(alert.path("brand").asText()));
+                if(!names.isEmpty())((ObjectNode)alert).put("brand",str(names.getFirst(),"name"));
+            }
+            return result;
+        }catch(Exception e){throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,"Anomaly scan unavailable");}
     }
     public Map<String,Object> evaluation(String token,UUID id){
         requireOps(token);requireEval();var r=row(id,false);
@@ -698,6 +996,10 @@ public class ConversationService {
         requireOps(token);var r=row(id,true);
         if(!"AI".equals(r.get("mode"))||Boolean.TRUE.equals(r.get("opted_out")))throw new ResponseStatusException(HttpStatus.CONFLICT);
         String phone=db.queryForObject("SELECT phone FROM ndr.customers WHERE id=?",String.class,r.get("customer_id"));
+        ObjectNode draft=(ObjectNode)json.readTree(str(r,"state_json"));
+        if(draft.path("anomaly_pending").asBoolean(false)){
+            return Map.of("accepted",notifyAnomalyOnce(id,r));
+        }
         boolean sent=channels.startTemplate(phone);
         timeline(uuid(r.get("case_id")),sent?"META_TEMPLATE_ACCEPTED":"META_TEMPLATE_NOT_SENT",Map.of());return Map.of("accepted",sent);
     }

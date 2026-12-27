@@ -8,7 +8,7 @@ public final class BrandConfigurationService {
     private final JdbcTemplate db;
     public BrandConfigurationService(JdbcTemplate db){this.db=db;}
     public List<Map<String,Object>> brands(){
-        return db.queryForList("SELECT b.id,b.name,coalesce(c.tone,'friendly') AS tone,c.languages::text AS languages,c.allowed_actions::text AS allowed_actions FROM ndr.brands b LEFT JOIN ndr.brand_config c ON c.brand_id=b.id ORDER BY b.name");
+        return db.queryForList("SELECT b.id,b.name,coalesce(c.tone,'friendly') AS tone,c.languages::text AS languages,c.allowed_actions::text AS allowed_actions,coalesce(p.status,'NOT_TRACKED') AS policy_status,coalesce(p.required_chunks,0) AS policy_chunks FROM ndr.brands b LEFT JOIN ndr.brand_config c ON c.brand_id=b.id LEFT JOIN ndr.brand_policy_index_state p ON p.brand_id=b.id ORDER BY b.name");
     }
     public Map<String,Object> brand(UUID id,JsonNode body){
         String tone=body.path("tone").asText("friendly");

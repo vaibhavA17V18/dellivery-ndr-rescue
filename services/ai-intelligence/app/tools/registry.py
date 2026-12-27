@@ -10,3 +10,9 @@ def lookup_policy(intent,brand_id):
     return retrieve(intent,brand_id)
 
 TOOLS = {"interpret_message": interpret_message, "lookup_policy": lookup_policy}
+
+def authorize_action(action,brand_id,facts=None):
+    from ..rag.retrieval.decision import action_decision
+    return action_decision(action,brand_id,facts)
+
+TOOLS["authorize_action"]=authorize_action

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Isolated Dellivery integration regression; no live TMS, credentials or volumes."""
-import copy, datetime as dt, json, os, pathlib, secrets, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import copy, datetime as dt, hashlib, hmac, json, os, pathlib, secrets, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
@@ -8,7 +8,10 @@ FIXTURES = {
     'ADDRESS': 'ADDRESS_ISSUE', 'LOSTACK': 'ADDRESS_ISSUE',
     'REATTEMPT': 'CUSTOMER_NOT_REACHABLE', 'RTO': 'CUSTOMER_NOT_REACHABLE',
     'PAYMENT': 'CUSTOMER_NOT_REACHABLE', 'STOP': 'CUSTOMER_NOT_REACHABLE',
-    'HUMAN': 'CUSTOMER_NOT_REACHABLE',
+    'HUMAN': 'CUSTOMER_NOT_REACHABLE', 'HUMANFAIL': 'CUSTOMER_NOT_REACHABLE',
+    'POLICYAI': 'CUSTOMER_NOT_REACHABLE', 'POLICYHUMAN': 'CUSTOMER_NOT_REACHABLE',
+    'ANOMALY': 'CUSTOMER_NOT_REACHABLE', 'HUMANRTO':'CUSTOMER_REFUSED', 'HUMANPAY':'COD_NOT_READY', 'HUMANADDRESS':'ADDRESS_ISSUE',
+    'POLICYDOC_A':'CUSTOMER_NOT_REACHABLE','POLICYDOC_B':'CUSTOMER_NOT_REACHABLE','POLICYDOC_HUMAN':'CUSTOMER_NOT_REACHABLE','METAHUMAN':'CUSTOMER_NOT_REACHABLE',
 }
 
 def fixtures():
@@ -20,6 +23,12 @@ def fixtures():
             courier_remark='Synthetic test only', customer={'name':'Synthetic Customer','phone':f'90000000{i:02d}','preferred_language':'en'},
             address={'line1':'Old Test Street','landmark':'Old Test Landmark','city':'Pune','pincode':'411041'},
             payment_mode='COD', cod_amount=400, items=[], status='NDR', opted_out=False, timeline=[])
+    for name in ('POLICYAI','POLICYHUMAN'):
+        out['MOCK-'+name]['brand']='Synthetic Restricted Brand'
+    for name in ('POLICYDOC_A','POLICYDOC_HUMAN'):
+        out['MOCK-'+name]['brand']='Synthetic Document Restricted'
+    out['MOCK-POLICYDOC_B']['brand']='Synthetic Document Allowed'
+    out['MOCK-ANOMALY']['items']=[{'sku':'TEST-RED','quantity':7}]
     return out
 
 class Mock(BaseHTTPRequestHandler):
@@ -60,6 +69,7 @@ class Mock(BaseHTTPRequestHandler):
         with self.lock:
             row=self.rows.get(awb)
             if not row: return self.send_json(404,{'error':'no shipment'})
+            if awb=='MOCK-HUMANFAIL':return self.send_json(500,{'error':'simulated no delivery update'})
             saved=self.ledger.get(idem)
             if saved:
                 if saved[:3]!=(awb,action,payload): return self.send_json(409,{'error':'idempotency conflict'})
@@ -90,8 +100,8 @@ class Mock(BaseHTTPRequestHandler):
             if awb=='MOCK-LOSTACK': return self.send_json(500,{'error':'simulated lost acknowledgement'})
             return self.send_json(200,result)
 
-def request(base,path,payload=None,headers=None):
-    r=urllib.request.Request(base+path,data=None if payload is None else json.dumps(payload).encode(),headers={'Content-Type':'application/json',**(headers or {})})
+def request(base,path,payload=None,headers=None,method=None):
+    r=urllib.request.Request(base+path,method=method,data=None if payload is None else json.dumps(payload).encode(),headers={'Content-Type':'application/json',**(headers or {})})
     try:
         with urllib.request.urlopen(r,timeout=130) as response: return json.load(response)
     except urllib.error.HTTPError as e: raise RuntimeError(f'{r.get_method()} {path} HTTP {e.code}') from None
@@ -152,40 +162,153 @@ def exercise():
     for item in scenarios:
         try: check(*item); print('PASS | '+item[0]+' — conversation, action, independent GET, one mutation',flush=True)
         except Exception as e: errors.append(item[0]); print('FAIL | '+item[0]+' | '+str(e),flush=True)
+    def take(cid):request(base,f'/api/ops/conversations/{cid}/takeover',{'resume':False},ops)
+    def proposal(cid,action,payload,keep_open=False):
+        return request(base,f'/api/ops/conversations/{cid}/resolution',{'action':action,'payload':payload,'keep_open':keep_open},ops)
+    def count(awb):return request(mock,'/test/counts',headers=auth).get(awb,0)
+    def human(name,action,payload,outcome,verify):
+        awb='MOCK-'+name;cid=start(awb);take(cid)
+        require(status(cid)['mode']=='HUMAN','Takeover not active')
+        require(proposal(cid,action,payload)['accepted'],'Proposal not accepted')
+        require(status(cid)['actions']==[] and count(awb)==0,'Pre-confirmation mutation')
+        chat=request(base,f'/api/chat/{cid}')
+        require(chat['confirmation']=='human','Missing customer Yes/No controls')
+        send(cid,'no');require(status(cid)['mode']=='HUMAN' and count(awb)==0,'No triggered write')
+        require(proposal(cid,action,payload)['accepted'],'Revised proposal not accepted')
+        try:
+            request(base,f'/api/chat/{cid}/messages',{'text':'yes','confirmation_revision':chat['confirmation_revision']})
+            raise AssertionError('Stale confirmation accepted')
+        except RuntimeError as exc:require('409' in str(exc),'Expected stale confirmation 409')
+        send(cid,'yes that is correct')
+        st=status(cid); require(st['mode']=='CLOSED' and st['outcome']==outcome,'Human case not resolved: ' + str(st['actions']) + str([e for e in st['events'] if e['kind'] == 'TMS_WRITE_UNCONFIRMED']))
+        require(len(st['actions'])==1 and st['actions'][0]['status']=='SUCCEEDED','Human write not verified')
+        require(verify(shipment(awb)) and count(awb)==1,'Independent GET or mutation count wrong')
+        send(cid,'yes');require(count(awb)==1,'Repeated confirmation wrote twice')
+    human_scenarios=[
+        ('HUMAN','reattempt',{'date':day.isoformat(),'slot':'afternoon'},'reattempt',lambda s:s.get('next_attempt')=={'date':day.isoformat(),'slot':'afternoon'}),
+        ('HUMANADDRESS','address',expected_address,'address_update',lambda s:s['address']==expected_address),
+        ('HUMANRTO','rto',{},'rto',lambda s:s['status']=='RTO_CONFIRMED'),
+        ('HUMANPAY','payment-mode',{'mode':'prepaid'},'prepaid',lambda s:s['payment_mode']=='PREPAID_PENDING')]
+    print("Waiting 61 seconds for TMS rate-limit reset", flush=True)
+    time.sleep(61)
+    for scenario in human_scenarios:
+        try:human(*scenario);print('PASS | '+scenario[0]+' — customer confirmation, operator action, verified closure',flush=True)
+        except Exception as e:errors.append(scenario[0]);print('FAIL | '+scenario[0]+' | '+str(e),flush=True)
     try:
-        cid=start('MOCK-HUMAN');send(cid,'I want to talk to a human about delivery')
-        require(status(cid)['mode']=='HUMAN','No human handoff'); require(not status(cid)['actions'],'Unexpected mutation')
-        require(any(str(x['conversation_id'])==cid for x in request(base,'/api/ops/handoffs',headers=ops)['items']),'Not in handoff queue')
-        print('PASS | HUMAN — handoff visible, no mutation',flush=True)
-    except Exception as e: errors.append('HUMAN');print('FAIL | HUMAN | '+str(e),flush=True)
-    print(f'LOCAL MOCK RESULT: {7-len(errors)}/7 scenarios passed',flush=True)
+        cid=start('MOCK-HUMANFAIL');take(cid);proposal(cid,'reattempt',{'date':day.isoformat(),'slot':'afternoon'})
+        send(cid,'yes')
+        require(status(cid)['mode']=='HUMAN' and status(cid)['actions'][0]['status']=='UNKNOWN','Unknown write closed or escaped review')
+        request(base,f'/api/ops/conversations/{cid}/reconcile',{},ops)
+        require(status(cid)['mode']=='HUMAN' and count('MOCK-HUMANFAIL')==0,'Reconciliation mutated TMS or closed case')
+        print('PASS | HUMANFAIL — failure remains unresolved, GET-only verification',flush=True)
+    except Exception as e:errors.append('HUMANFAIL');print('FAIL | HUMANFAIL | '+str(e),flush=True)
+    try:
+        ai=start('MOCK-POLICYAI');human_id=start('MOCK-POLICYHUMAN')
+        brand=next(b for b in request(base,'/api/ops/brands',headers=ops) if b['name']=='Synthetic Restricted Brand')
+        request(base,'/api/ops/brands/'+str(brand['id']),{'tone':'friendly','languages':['en'],'allowed_actions':['address','reattempt','opt-out']},ops,method='PUT')
+        send(ai,'Please cancel my order')
+        require(not status(ai)['actions'] and not request(base,f'/api/chat/{ai}')['confirmation'],'Prohibited AI proposal')
+        take(human_id);require(proposal(human_id,'rto',{})['accepted'] is False,'Human bypassed policy')
+        send(human_id,'yes');require(count('MOCK-POLICYHUMAN')==0 and count('MOCK-POLICYAI')==0,'Forbidden mutation')
+        print('PASS | POLICY — same restriction enforced on AI and human',flush=True)
+    except Exception as e:errors.append('POLICY');print('FAIL | POLICY | '+str(e),flush=True)
+    try:
+        cid=start('MOCK-ANOMALY');chat=request(base,f'/api/chat/{cid}')
+        require(chat['confirmation']=='anomaly','Missing anomaly reconfirmation')
+        send(cid,'no');require(status(cid)['mode']=='HUMAN' and count('MOCK-ANOMALY')==0,'Anomaly disagreement mutated or closed')
+        print('PASS | ANOMALY — quantity reconfirmation, dispute to human, no mutation',flush=True)
+    except Exception as e:errors.append('ANOMALY');print('FAIL | ANOMALY | '+str(e),flush=True)
+    print("Waiting 61 seconds for TMS rate-limit reset", flush=True)
+    time.sleep(61)
+    try:
+        blocked=start('MOCK-POLICYDOC_A');allowed=start('MOCK-POLICYDOC_B');hid=start('MOCK-POLICYDOC_HUMAN')
+        brands={b['name']:str(b['id']) for b in request(base,'/api/ops/brands',headers=ops)}
+        def upload(brand,policy):
+            boundary='test-'+secrets.token_hex(12)
+            body=(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="policy.txt"\r\nContent-Type: text/plain\r\n\r\n{policy}\r\n--{boundary}--\r\n').encode()
+            req=urllib.request.Request(base+'/api/ops/brands/'+brands[brand]+'/policies',data=body,headers={**ops,'Content-Type':'multipart/form-data; boundary='+boundary})
+            with urllib.request.urlopen(req,timeout=100) as res:result=json.load(res)
+            require(result['chunk_count']>=1,'Document not indexed')
+        upload('Synthetic Document Restricted','No rescheduling.')
+        upload('Synthetic Document Allowed','Rescheduling is allowed.')
+        message=f'Please reschedule delivery for {day.isoformat()} afternoon'
+        send(blocked,message)
+        require(not status(blocked)['actions'] and not request(base,f'/api/chat/{blocked}')['confirmation'],'Restricted document bypassed by AI')
+        take(hid);require(not proposal(hid,'reattempt',{'date':day.isoformat(),'slot':'afternoon'})['accepted'],'Restricted document bypassed by human')
+        send(hid,'yes');require(count('MOCK-POLICYDOC_A')==0 and count('MOCK-POLICYDOC_HUMAN')==0,'Restricted write')
+        send(allowed,message)
+        require(request(base,f'/api/chat/{allowed}')['confirmation']=='schedule','Other brand restriction leaked')
+        send(allowed,'yes')
+        require(status(allowed)['mode']=='CLOSED' and count('MOCK-POLICYDOC_B')==1,'Allowed brand not resolved')
+        require(shipment('MOCK-POLICYDOC_B')['next_attempt']=={'date':day.isoformat(),'slot':'afternoon'},'Allowed brand readback mismatch')
+        print('PASS | POLICYDOC — actual Chroma upload, brand isolation, AI and operator enforcement',flush=True)
+    except Exception as e:errors.append('POLICYDOC');print('FAIL | POLICYDOC | '+str(e),flush=True)
+    try:
+        awb='MOCK-METAHUMAN';cid=start(awb);take(cid)
+        def webhook(mid,revision,conversation=cid,yes=True):
+            phone=shipment(awb)['customer']['phone']
+            button='ndr:'+('yes' if yes else 'no')+':'+conversation+':'+revision
+            event={'entry':[{'changes':[{'value':{'messages':[{'id':mid,'from':phone,'type':'interactive','interactive':{'button_reply':{'id':button,'title':'Yes' if yes else 'No'}}}]}}]}]}
+            raw=json.dumps(event).encode()
+            sig='sha256='+hmac.new(os.environ['MOCK_META_SECRET'].encode(),raw,hashlib.sha256).hexdigest()
+            req=urllib.request.Request(base+'/api/channels/meta',data=raw,headers={'X-Hub-Signature-256':sig,'Content-Type':'application/json'})
+            with urllib.request.urlopen(req,timeout=130) as res:require(json.load(res)['accepted'],'Webhook rejected')
+        payload={'date':day.isoformat(),'slot':'afternoon'}
+        require(proposal(cid,'reattempt',payload)['accepted'],'Initial Meta proposal failed')
+        old=request(base,f'/api/chat/{cid}')['confirmation_revision']
+        webhook('meta-no',old,yes=False)
+        require(count(awb)==0 and status(cid)['mode']=='HUMAN','Meta No wrote or closed')
+        require(proposal(cid,'reattempt',payload)['accepted'],'Revised Meta proposal failed')
+        current=request(base,f'/api/chat/{cid}')['confirmation_revision']
+        webhook('meta-stale',old)
+        webhook('meta-wrong-case',current,conversation='00000000-0000-0000-0000-000000000000')
+        require(count(awb)==0 and status(cid)['mode']=='HUMAN','Stale or wrong-case button accepted')
+        webhook('meta-yes',current);webhook('meta-yes',current)
+        require(status(cid)['mode']=='CLOSED' and count(awb)==1,'Valid signed Meta callback did not close exactly once')
+        require(shipment(awb)['next_attempt']==payload,'Meta independent GET mismatch')
+        print('PASS | META — signed inbound, stale/cross-case rejection, idempotent verified closure',flush=True)
+    except Exception as e:errors.append('META');print('FAIL | META | '+str(e),flush=True)
+    total=15
+    print(f'LOCAL MOCK RESULT: {total-len(errors)}/{total} scenarios passed',flush=True)
     if errors: raise SystemExit(1)
 
 def run():
     root=pathlib.Path.cwd(); require((root/'compose.yaml').is_file(),'Run from the existing project root')
     names=['postgres','redis','tms-integration','ndr-operations','ai-intelligence']; images={}
-    for name in names:
-        cid=subprocess.check_output(['docker','compose','ps','-q',name],text=True).strip()
-        if not cid: raise RuntimeError('Start original container first: '+name)
-        images[name]=subprocess.check_output(['docker','inspect','--format','{{.Image}}',cid],text=True).strip()
-        # Explicit local image tag, uniquely associated with the exact running image.
-    project='dellivery-mock-'+secrets.token_hex(4); tags={}; started=False
-    dbpass=secrets.token_hex(32); token=secrets.token_hex(32); op=secrets.token_hex(32); api='mock-'+secrets.token_hex(24)
+    build='--build' in sys.argv
+    if not build:
+        for name in names:
+            cid=subprocess.check_output(['docker','compose','ps','-q',name],text=True).strip()
+            if not cid:raise RuntimeError('Start original container first or pass --build: '+name)
+            images[name]=subprocess.check_output(['docker','inspect','--format','{{.Image}}',cid],text=True).strip()
+    project='dellivery-mock-'+secrets.token_hex(4);tags={};started=False
+    dbpass=secrets.token_hex(32); token=secrets.token_hex(32); op=secrets.token_hex(32); api='mock-'+secrets.token_hex(24);meta_secret=secrets.token_hex(32)
+    meta_phone=fixtures()['MOCK-METAHUMAN']['customer']['phone']
     with tempfile.TemporaryDirectory(prefix=project+'-') as temp:
         temp=pathlib.Path(temp); runner=temp/'runner.py'; runner.write_bytes(pathlib.Path(__file__).read_bytes()); runner.chmod(0o644)
         init=temp/'init.sql'; init.write_text('\n'.join(f"CREATE ROLE {s}_user LOGIN PASSWORD '{dbpass}'; CREATE SCHEMA {s} AUTHORIZATION {s}_user; GRANT CONNECT ON DATABASE dellivery TO {s}_user; ALTER ROLE {s}_user IN DATABASE dellivery SET search_path TO {s};" for s in ('tms','ndr','ai'))); init.chmod(0o644)
         compose=temp/'compose.json'; cmd=['docker','compose','-p',project,'-f',str(compose)]
         try:
-            for name,img in images.items():
-                tag=f'{project}-{name}:local'; subprocess.run(['docker','image','tag',img,tag],check=True); tags[name]=tag
+            if build:
+                for name,image in [('postgres','postgres:17'),('redis','redis:7-alpine')]:
+                    if subprocess.run(['docker','image','inspect',image],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode:
+                        subprocess.run(['docker','pull',image],check=True)
+                    tag=f'{project}-{name}:local';subprocess.run(['docker','image','tag',image,tag],check=True);tags[name]=tag
+                for name in ('tms-integration','ndr-operations','ai-intelligence','frontend'):
+                    tag=f'{project}-{name}:local'
+                    context=root/('frontend' if name=='frontend' else 'services/'+name)
+                    subprocess.run(['docker','build','-t',tag,str(context)],check=True);tags[name]=tag
+            else:
+                for name,img in images.items():
+                    tag=f'{project}-{name}:local'; subprocess.run(['docker','image','tag',img,tag],check=True); tags[name]=tag
             common={'INTERNAL_SERVICE_TOKEN':token}
             spec={'services':{
                 'postgres':{'image':tags['postgres'],'environment':{'POSTGRES_DB':'dellivery','POSTGRES_USER':'postgres','POSTGRES_PASSWORD':dbpass},'volumes':['db:/var/lib/postgresql/data',str(init)+':/docker-entrypoint-initdb.d/01-test.sql:ro'],'healthcheck':{'test':['CMD-SHELL','pg_isready -U postgres -d dellivery -h 127.0.0.1'],'interval':'3s','timeout':'3s','retries':30}},
                 'redis':{'image':tags['redis'],'healthcheck':{'test':['CMD','redis-cli','ping'],'interval':'3s','timeout':'3s','retries':30}},
-                'mock-tms':{'image':tags['ai-intelligence'],'entrypoint':['python','/test/runner.py','--serve'],'command':[],'environment':{'MOCK_API_KEY':api,'OPS_TOKEN':op},'volumes':[str(runner)+':/test/runner.py:ro']},
+                'mock-tms':{'image':tags['ai-intelligence'],'entrypoint':['python','/test/runner.py','--serve'],'command':[],'environment':{'MOCK_API_KEY':api,'OPS_TOKEN':op,'MOCK_META_SECRET':meta_secret},'volumes':[str(runner)+':/test/runner.py:ro']},
                 'tms-integration':{'image':tags['tms-integration'],'environment':{**common,'TMS_DB_PASSWORD':dbpass,'TMS_API_KEY':api,'TMS_API_BASE_URL':'http://mock-tms:8090','TMS_POLLING_ENABLED':'false','TMS_OUTBOX_ENABLED':'false','NDR_OPERATIONS_URL':'http://ndr-operations:8080'},'depends_on':{'postgres':{'condition':'service_healthy'},'redis':{'condition':'service_healthy'}}},
-                'ndr-operations':{'image':tags['ndr-operations'],'environment':{**common,'NDR_DB_PASSWORD':dbpass,'OPS_TOKEN':op,'EVAL_ENABLED':'true','NDR_PROCESSING_ENABLED':'true','REMINDER_MINUTES':'10000','VOICE_MINUTES':'10000','TMS_INTERNAL_URL':'http://tms-integration:8080','AI_INTERNAL_URL':'http://ai-intelligence:8000'},'depends_on':{'postgres':{'condition':'service_healthy'}}},
-                'ai-intelligence':{'image':tags['ai-intelligence'],'environment':{**common,'AI_DB_PASSWORD':dbpass,'GEMINI_API_KEY':'','CHROMA_PATH':'/chroma'},'volumes':['chroma:/chroma'],'depends_on':{'postgres':{'condition':'service_healthy'}}},
+                'ndr-operations':{'image':tags['ndr-operations'],'environment':{**common,'NDR_DB_PASSWORD':dbpass,'OPS_TOKEN':op,'EVAL_ENABLED':'true','ANOMALY_AUTO_ENABLED':'false','META_APP_SECRET':meta_secret,'CHANNEL_TEST_ALLOWLIST':meta_phone,'NDR_PROCESSING_ENABLED':'true','REMINDER_MINUTES':'10000','VOICE_MINUTES':'10000','TMS_INTERNAL_URL':'http://tms-integration:8080','AI_INTERNAL_URL':'http://ai-intelligence:8000'},'depends_on':{'postgres':{'condition':'service_healthy'}}},
+                'ai-intelligence':{'image':tags['ai-intelligence'],'entrypoint':['python','/test/runner.py','--serve-ai'],'command':[],'environment':{**common,'AI_DB_PASSWORD':dbpass,'GEMINI_API_KEY':'','CONTEXT_LLM_ENABLED':'false','CHROMA_PATH':'/chroma','PYTHONPATH':'/app'},'volumes':['chroma:/chroma',str(runner)+':/test/runner.py:ro'],'depends_on':{'postgres':{'condition':'service_healthy'}}},
             },'networks':{'default':{'internal':True}},'volumes':{'db':{},'chroma':{}}}
             compose.write_text(json.dumps(spec)); compose.chmod(0o600)
             print('Starting isolated test project: '+project+' (original containers untouched)',flush=True); started=True
@@ -193,8 +316,8 @@ def run():
             result=subprocess.run(cmd+['exec','-T','mock-tms','python','/test/runner.py','--exercise'])
             # Audit the durable TMS records separately from the conversation API.
             audit = subprocess.check_output(cmd+['exec','-T','postgres','psql','-U','postgres','-d','dellivery','-At','-v','ON_ERROR_STOP=1','-c',"SELECT count(*) FROM tms.writes WHERE status='SUCCEEDED' AND awb LIKE 'MOCK-%'"],text=True).strip()
-            print('Verified durable TMS write rows: '+audit+' (expected 6)',flush=True)
-            if result.returncode==0 and audit!='6':
+            print('Verified durable TMS write rows: '+audit+' (expected 12)',flush=True)
+            if result.returncode==0 and audit!='12':
                 print('FAIL | Unexpected number of successful TMS writes',flush=True)
                 return 1
             if result.returncode:
@@ -207,7 +330,29 @@ def run():
                 subprocess.run(cmd+['down','-v','--remove-orphans'])
             for tag in tags.values(): subprocess.run(['docker','image','rm',tag],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 
+def serve_ai():
+    # Test-only provider double; real Chroma storage, API, graph, DB and services.
+    # No provider token or external network; never used by production entrypoint.
+    import hashlib
+    import uvicorn
+    from app.rag.ingestion import documents
+    from app.rag.retrieval import search,decision
+    from app.api import routes
+    def embed(text):
+        raw=hashlib.sha256(text.encode()).digest()
+        return [(raw[i%len(raw)]-127.5)/127.5 for i in range(768)]
+    def model(method,body,model_name):
+        assert method=='generateContent'
+        facts=json.loads(body['contents'][0]['parts'][0]['text'])
+        assert facts['action']=='reattempt' and 'Rescheduling is allowed.' in facts['policy_documents']
+        return {'candidates':[{'content':{'parts':[{'text':json.dumps({'decision':'allow','evidence':''})}]}}]}
+    documents.embedding=search.query_embedding=decision.query_embedding=embed
+    routes.GEMINI_KEY=decision.GEMINI_KEY='synthetic-test-provider'
+    decision.gemini=model
+    uvicorn.run('app.main:app',host='0.0.0.0',port=8000)
+    
 if __name__=='__main__':
     if '--serve' in sys.argv: ThreadingHTTPServer(('0.0.0.0',8090),Mock).serve_forever()
     elif '--exercise' in sys.argv: exercise()
+    elif '--serve-ai' in sys.argv: serve_ai()
     else: sys.exit(run())
